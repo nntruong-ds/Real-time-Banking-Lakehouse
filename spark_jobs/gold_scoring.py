@@ -15,6 +15,7 @@ Spark job Gold — đặc trưng theo thẻ + chấm điểm gian lận (scoreca
     lakehouse.gold.scorecard              bảng điểm: (đặc trưng, ô) -> WoE, IV, trọng số, points
     lakehouse.gold.fraud_alerts           giao dịch bị cảnh báo (hàng đợi cho người duyệt)
     lakehouse.gold.model_metrics          kết quả đánh giá, MỖI lần chạy thêm dòng mới
+    lakehouse.gold.feature_drift          PSI từng đặc trưng + điểm: TRAIN so với TEST / từng tháng
     tag Nessie gold-<thời gian>-<run_id>  ảnh chụp lakehouse lúc xuất bản (common/versioning.py)
 
 Chạy lại bao nhiêu lần cũng được: dữ liệu 3 bảng đầu được thay nguyên khối trong một commit
@@ -35,9 +36,11 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
-from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURES, add_bins, apply_scorecard,
+from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURE_NAMES, FEATURES, PSI_WARN,
+                         add_bins, add_score_decile, apply_scorecard,
                          average_precision, card_features, choose_threshold, evaluate,
-                         fit_feature_weights, information_values, precision_at_k_daily,
+                         feature_drift, fit_feature_weights, information_values,
+                         precision_at_k_daily,
                          roc_auc, scorecard_with_weights, thresholds_for_rates,
                          train_scorecard, with_split, woe_columns)
 from common.tables import SILVER_TABLE
@@ -48,6 +51,7 @@ FEATURES_TABLE = f"{GOLD_NS}.transaction_features"
 SCORECARD_TABLE = f"{GOLD_NS}.scorecard"
 ALERTS_TABLE = f"{GOLD_NS}.fraud_alerts"
 METRICS_TABLE = f"{GOLD_NS}.model_metrics"
+DRIFT_TABLE = f"{GOLD_NS}.feature_drift"
 SCORECARD_COLS = ["feature", "bin", "n_total", "n_fraud", "fraud_rate", "woe", "iv",
                   "weight", "points", "run_id"]
 
@@ -296,6 +300,23 @@ def main():
     replace_table(spark, final.where("is_alert").select(
         "transaction_id", "card_token", "card_last4", "event_time", "merchant", "category",
         "amount", "score", "reasons", "is_fraud", "split", "run_id"), ALERTS_TABLE)
+    # Drift: phân phối dữ liệu mới (TEST, từng tháng) còn giống dữ liệu đã học (TRAIN) không?
+    deciles = scored.where("split = 'train'").approxQuantile(
+        "score", [i / 10 for i in range(1, 10)], 1e-3)
+    drift = (feature_drift(add_score_decile(scored, sorted(set(deciles))),
+                           FEATURE_NAMES + ["score_decile"])
+             .withColumn("run_id", F.lit(run_id)).persist(StorageLevel.DISK_ONLY))
+    replace_table(spark, drift, DRIFT_TABLE, partition_by_month=False)
+    # Xét cả TỪNG THÁNG: drift theo mùa (vd 12/2020 mua sắm cuối năm) bị che khi gộp cả TEST
+    for r in drift.where(f"psi > {PSI_WARN}").orderBy(F.desc("psi")).collect():
+        log(f"CANH BAO DRIFT: {r['feature']} PSI = {r['psi']:.3f} (> {PSI_WARN}) "
+            f"giai doan {r['period']} ({r['n']:,} giao dich)")
+    worst = drift.where("period = 'test'").orderBy(F.desc("psi")).first()
+    if worst:
+        log(f"Drift TRAIN -> TEST: lon nhat {worst['feature']} PSI = {worst['psi']:.3f} "
+            f"(< 0.1 on dinh, 0.1-{PSI_WARN} doi vua, > {PSI_WARN} can hoc lai)")
+    drift.unpersist()
+
     scorecard_df = (spark.createDataFrame(scorecard_with_weights(scorecard_rows, weights))
                     .withColumn("run_id", F.lit(run_id))
                     .select(*SCORECARD_COLS))          # dict -> cột bị xếp theo ABC; giữ thứ tự

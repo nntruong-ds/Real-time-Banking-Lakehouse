@@ -20,6 +20,12 @@ with **dbt** marts and cross-layer reconciliation tests, **Airflow 3** orchestra
   worse model from being published.
 - **Ops:** Iceberg compaction with before/after measurements, streaming latency p50/p95 measured
   end-to-end, every image version pinned, every container memory-limited, one-command health check.
+- **Optional single streaming job** (`--profile realtime1`): one Kafka read per micro-batch, writing
+  Bronze / DLQ / Silver with insert-only `MERGE` on natural keys — exactly-once that survives a
+  SIGKILL mid-batch and a full replay from a fresh checkpoint, with one JVM instead of two.
+- **Model monitoring:** PSI drift per feature and per month (catches the December-2020 holiday
+  shift hidden in the overall TEST figure), and an EBM challenger (interpret) compared at the same
+  alert budget: precision 0.97 · recall 0.82 · AP 0.96 vs the scorecard's 0.80 · 0.76 · 0.84.
 
 Quick start (Ubuntu, Docker, 16 GB RAM — details below in Vietnamese, steps 0–10):
 
@@ -42,7 +48,7 @@ Lakehouse xử lý giao dịch thẻ ngân hàng — vừa **batch** (nạp lị
 
 > **Trạng thái: đã xong Giai đoạn 5 — Dashboard Superset dạng code.** Dữ liệu là dataset giao dịch thẻ công khai **Sparkov** (Kaggle, ~1,85 triệu giao dịch, có nhãn gian lận).
 > Lịch sử 2019 → 06/2020 nạp bằng job batch; nửa cuối 2020 được phát lại qua Kafka như hệ thống thanh toán đang chạy.
-> Tầng Gold tính đặc trưng theo thẻ, chấm điểm bằng **scorecard WoE** học trên lịch sử; trên 6 tháng cuối 2020 mà scorecard chưa từng thấy đạt **precision 0,80 · recall 0,76** (Average Precision 0,84) — tăng dần qua các bản: Giai đoạn 3 đạt precision 0,62 · recall 0,62, Giai đoạn 5.1 đạt 0,71 · 0,71 (xem [Nhật ký cải tiến](#nhật-ký-cải-tiến)).
+> Tầng Gold tính đặc trưng theo thẻ, chấm điểm bằng **scorecard WoE** học trên lịch sử; trên 6 tháng cuối 2020 mà scorecard chưa từng thấy đạt **precision 0,80 · recall 0,76** (Average Precision 0,84) — tăng dần qua các bản: Giai đoạn 3 đạt precision 0,62 · recall 0,62, Giai đoạn 5.1 đạt 0,71 · 0,71.
 > **dbt** dựng bảng báo cáo và chạy test đối soát giữa các tầng; **Airflow** lên lịch mọi job; job **bảo trì Iceberg** gộp file nhỏ và đo hiệu quả trước/sau.
 > **Superset** hiển thị dashboard (tiền gian lận chặn được, precision/recall/AUC, độ trễ streaming p50/p95, hàng đợi cảnh báo), dashboard lưu dạng YAML trong repo.
 
@@ -113,6 +119,7 @@ Truy vấn:      Trino  (catalog "iceberg")
 | dbt | Bảng báo cáo + test đối soát, chạy SQL trên Trino | `dbt-core 1.11.16`, `dbt-trino 1.10.6` |
 | Airflow | Lên lịch, chạy lại khi lỗi, nạp lịch sử theo tháng | `apache/airflow:3.3.2` (LocalExecutor), hoặc Airflow 2.4+ có sẵn |
 | Superset | Dashboard, đọc qua Trino | `apache/superset:6.1.0` + driver `trino` |
+| Challenger (image tự build) | Mô hình EBM so với scorecard, đọc / ghi Iceberg bằng PyIceberg | `interpret-core 0.7.3`, `pyiceberg 0.10.0` |
 
 ### Dữ liệu
 
@@ -133,34 +140,6 @@ Dữ liệu thật không có lỗi hay bản trùng, nên producer **cài thêm
 | `dob` (ngày sinh) | `age` (tuổi lúc giao dịch) |
 | `cust_lat`, `cust_long` (tọa độ nhà) | `distance_km` (khoảng cách nhà khách → cửa hàng) |
 | `first_name`, `last_name`, `street`, `zip`, `job` | bỏ hẳn |
-
-### Quyết định thiết kế
-
-- **Ghim phiên bản mọi thứ**: lần chạy nào cũng giống nhau, không hỏng khi image `latest` thay đổi.
-- **Job chạy như service** (`restart: unless-stopped`): chết thì Docker tự chạy lại, đọc tiếp đúng chỗ nhờ checkpoint.
-- **Batch và stream dùng chung code**: mỗi dòng CSV được đổi thành đúng chuỗi JSON mà producer gửi vào Kafka, rồi đi qua cùng hàm `parse_events()` và cùng luật kiểm tra. `tests/test_backfill.py` chứng minh hai đường cho kết quả giống hệt.
-- **Backfill chạy lại không trùng**: ghi bằng `MERGE INTO ... WHEN NOT MATCHED THEN INSERT` theo `transaction_id`.
-- **Silver đọc Kafka, không đọc bảng Bronze**: nguồn streaming Iceberg ghi file offset vào checkpoint bằng FileIO của bảng; Nessie luôn gửi `io-impl = S3FileIO` cho mỗi bảng (ghi đè cấu hình Spark), mà S3FileIO không ghi được checkpoint cục bộ → lỗi `Invalid S3 URI`. Hai job cùng đọc Kafka với checkpoint riêng; Bronze vẫn là bản lưu thô để đối chiếu và nạp lại.
-- **Watermark bỏ trùng 2 giờ (theo thời gian giao dịch)**: producer tua nhanh 3600 lần, các partition Kafka có thể lệch nhau vài phút thời gian giao dịch; watermark ngắn sẽ làm rơi bản ghi đến trễ.
-- **Partition theo tháng, không theo ngày**: dataset chỉ ~3 nghìn giao dịch/ngày; chia theo ngày sinh hàng nghìn file nhỏ và bắt mỗi mẻ stream mở hàng chục file cùng lúc. Bảng cũ được đổi tại chỗ bằng partition evolution của Iceberg.
-- **Tắt `spark.sql.constraintPropagation`**: bộ lọc `error_reason IS NULL` (CASE WHEN của 10 luật) trên 29 cột làm bộ tối ưu Spark sinh ràng buộc theo cấp số nhân → tràn heap ngay lúc lập kế hoạch. `tests/test_streaming_plan.py` giữ lỗi này không quay lại.
-- **Trọng số scorecard = hồi quy logistic trên các cột WoE**: cộng WoE thô (trọng số 1) đếm đôi các đặc trưng tương quan (`txn_count_1h`, `txn_count_24h`, `gap_since_prev`, `amount_vs_30d` cùng đo "tiêu dồn dập"). Hồi quy chia lại phần đóng góp; đặc trưng ra trọng số âm bị bỏ rồi học lại, để ô rủi ro hơn không bao giờ làm điểm giảm. Viết bằng IRLS (Newton) trên phép tổng hợp của Spark — mỗi vòng một lần quét, giải hệ 10×10 bằng Python thuần — vì image Spark không có numpy (Spark ML Python cần numpy). Trên TEST: precision 0,71 → 0,80, recall 0,71 → 0,76, AP 0,79 → 0,84; lựa chọn này được quyết định trước trên tập validation tách từ TRAIN (AP 0,84 → 0,89).
-- **Ngưỡng chọn trên VALIDATION, không trên dữ liệu vừa học**: scorecard học trên TRAIN trước 21/04/2020, chọn tỷ lệ cảnh báo có F1 cao nhất trên 21/04 → 21/06/2020 (`VALID_START`); rồi học lại trên toàn bộ TRAIN và đặt ngưỡng ở đúng tỷ lệ đó. Kết quả validation ghi vào `model_metrics` (dòng `split = 'valid'`).
-- **Mỗi lần xuất bản Gold gắn một tag Nessie** (`gold-<thời gian>-<run_id>`): tag giữ nguyên TOÀN BỘ lakehouse lúc đó (scorecard, trọng số, đặc trưng, cảnh báo, Silver đã học), nên biết một cảnh báo do phiên bản scorecard nào sinh ra (cột `run_id` ở các bảng gold, `nessie_tag` ở `model_metrics`) và đọc lại / huấn luyện lại được đúng như cũ. Tag giữ file khỏi Nessie GC, nên chỉ giữ `GOLD_TAG_KEEP` tag gần nhất (mặc định 10). Gọi REST API v2 của Nessie bằng thư viện chuẩn `urllib`.
-- **dbt thay bảng bằng `CREATE OR REPLACE`** (`on_table_exists: replace`) thay vì xóa rồi tạo lại: dashboard không còn thấy bảng biến mất trong lúc build. Hai bảng Superset đọc (`kpi_summary`, `fct_daily_fraud`) có **contract** (tên + kiểu cột): sửa SQL làm đổi kiểu là dbt báo lỗi trước khi dashboard vỡ. **Unit test** dbt kiểm logic SQL trên dữ liệu tự đặt (mức rủi ro thẻ; KPI luôn đọc lần chạy đã xuất bản).
-- **Chấm điểm bằng scorecard WoE, không dùng mô hình hộp đen**: cách ngân hàng vẫn dùng cho chấm điểm rủi ro — mỗi cảnh báo có lý do đọc được (`hour=23`, `category_amount=shopping_net|800-1000`), bảng điểm nằm ngay trong lakehouse để kiểm toán.
-- **Đánh giá trung thực**: học WoE và chọn ngưỡng chỉ trên TRAIN (fraudTrain); precision/recall báo cáo trên TEST (fraudTest). Đặc trưng theo thẻ chỉ dùng giao dịch **trước** giao dịch đang xét (`tests/test_gold.py` kiểm tra).
-- **Airflow chỉ điều phối, không chạy việc nặng**: mỗi task là một container Spark/dbt riêng (`DockerOperator`, dùng đúng image của compose), xong thì tự xóa. Airflow 3 chạy dạng `standalone` trong một container để vừa máy 16 GB; môi trường production sẽ tách api-server, scheduler, dag-processor và chạy task trên Kubernetes.
-- **Nạp lịch sử theo tháng bằng dynamic task mapping**: 18 task, tháng nào lỗi chạy lại tháng đó; job dùng MERGE nên chạy lại không trùng.
-- **Test đối soát trong dbt**: Bronze (đếm theo `transaction_id`) = Silver = Gold, tổng tiền khớp tới từng xu, bảng cảnh báo khớp bảng đặc trưng; thêm **cổng chất lượng mô hình** (precision/recall trên TEST ≥ 0,5) — sửa code làm mô hình tệ đi thì pipeline báo đỏ.
-- **Bảo trì Iceberg: mỗi bảng một commit** (tắt `partial-progress`): metadata mà Nessie trả về chỉ chứa snapshot hiện tại, nên commit từng phần làm các commit sau không kiểm được lịch sử (`Cannot determine history`). Cũng vì vậy phải tắt luồng streaming khi bảo trì.
-- **Dashboard dạng code**: Superset chỉ đọc `marts.*`; mọi phép tính (p50/p95, tỷ lệ tiền chặn được...) nằm trong dbt, có test. Dashboard được export thành YAML trong `superset/` và nạp lại mỗi lần container khởi động — sửa trên giao diện xong thì `bash scripts/xuat_dashboard.sh` để lưu ngược về git.
-- **Độ trễ đầu-cuối đo trên dữ liệu thật**: `kafka_timestamp` (lúc producer gửi, ở Bronze) → `silver_time` (lúc mẻ streaming bắt đầu xử lý; chưa gồm vài giây ghi + commit của mẻ, xem log `xu ly ... giay`), lấy p50/p95 trên mọi giao dịch đi qua stream (`marts.fct_stream_latency`, `marts.kpi_summary`).
-- **Bảo trì Iceberg không dùng `expire_snapshots`/`remove_orphan_files`**: với Nessie, dọn snapshot và file thừa là việc của Nessie GC (biết file nào còn được branch/tag khác dùng). Job chỉ gộp file (`rewrite_data_files`) và manifest (`rewrite_manifests`); sau đó DAG bảo trì chạy **Nessie GC** (`nessie-gc gc`) xóa file mà không commit nào trong 7 ngày gần nhất (`NESSIE_GC_CUTOFF`) còn dùng — file cũ sau compaction, dữ liệu gold bị ghi đè. GC không xóa file nào mới hơn lúc bắt đầu quét, nên chạy được khi stream đang ghi.
-- **DAG bảo trì tự dừng stream một cách an toàn**: dừng `bronze-stream`/`silver-stream`, rồi kiểm tra checkpoint của cả 4 query. Mẻ nào đã lên kế hoạch (`offsets/N`) mà chưa hoàn thành (`commits/N`) — tức bị dừng giữa chừng, có thể đã commit vào Iceberg — thì bật lại stream cho làm xong mẻ đó trước. Lý do: khi chạy lại mẻ N, sink Iceberg chỉ nhận ra "đã ghi rồi" nếu commit gần nhất của bảng là của chính mẻ đó; để compaction chen vào trước thì có thể ghi trùng. Bảo trì xong (kể cả khi lỗi) thì chỉ bật lại đúng những stream đã dừng.
-- **Một pool Spark cho mọi DAG**: mọi task Spark xếp hàng qua pool `lakehouse_spark` (1 slot, tạo khi Airflow khởi động) — daily, backfill và bảo trì không bao giờ chạy cùng lúc nhiều container Spark 3 GB trên máy 16 GB.
-- **Cổng chất lượng ngay trong job gold**: precision/recall trên TEST dưới mức tối thiểu (mặc định 0,5, giống cổng của dbt) thì job **không ghi đè** các bảng gold — dashboard giữ kết quả của lần đạt gần nhất — nhưng vẫn ghi lần chạy đó vào `model_metrics` với `published = false` để biết vì sao bị chặn; `marts.kpi_summary` chỉ đọc lần đã xuất bản.
-- **Mọi cổng chỉ mở cho `127.0.0.1`**: Airflow giữ `docker.sock` (tương đương quyền root trên máy) và không yêu cầu đăng nhập, nên tuyệt đối không mở ra mạng LAN/wifi. Mật khẩu kho S3 và Postgres của Airflow đọc từ `.env` (để trống thì dùng mặc định cho máy cá nhân).
 
 ---
 
@@ -228,7 +207,7 @@ docker compose ps -a
 docker compose --profile jobs run --rm spark-tools
 ```
 
-**Kết quả đúng:** dòng cuối `40 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
+**Kết quả đúng:** dòng cuối `48 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
 
 | File test | Kiểm tra gì |
 | --- | --- |
@@ -315,6 +294,16 @@ Với `SPEED=3600`, cả fraudTest (≈ 6 tháng dữ liệu) phát xong trong k
 
 Spark UI: http://localhost:4040 (Bronze), http://localhost:4041 (Silver), tab **Structured Streaming**.
 
+**Chế độ gộp — 1 job thay cho 2, ít RAM hơn** (Đợt 3). Thay cho lệnh trên (chọn MỘT trong hai, không bật cả hai):
+
+```bash
+docker compose --profile realtime stop bronze-stream silver-stream    # nếu đang chạy chế độ 2 job
+docker compose --profile realtime1 up -d
+docker logs -f lakehouse-stream
+```
+
+Job `lakehouse-stream` ([`spark_jobs/stream_ingestion.py`](spark_jobs/stream_ingestion.py)) đọc Kafka một lần; mỗi mẻ ghi Bronze, DLQ và Silver bằng `MERGE ... WHEN NOT MATCHED INSERT` theo khóa tự nhiên (Bronze/DLQ: partition + offset Kafka; Silver: `transaction_id`). Đổi qua lại hai chế độ không sinh bản trùng: job gộp đọc lại Kafka từ đầu và MERGE bỏ qua dòng đã có. Spark UI: http://localhost:4045.
+
 ---
 
 ## Bước 6 — Kiểm tra toàn bộ hệ thống bằng một lệnh
@@ -373,6 +362,7 @@ Rồi xem chi tiết bằng [`sql/check_gold.sql`](sql/check_gold.sql): kết qu
 | `gold.scorecard` | Bảng điểm: (đặc trưng, ô) → số giao dịch, tỷ lệ gian lận, WoE, IV, trọng số, points (= trọng số × WoE, đúng phần cộng vào điểm) |
 | `gold.fraud_alerts` | Các giao dịch bị cảnh báo — hàng đợi cho người duyệt (kèm `run_id`) |
 | `gold.model_metrics` | Precision/recall/F1/ROC-AUC/Average Precision/precision@k mỗi lần chạy, kể cả lần bị cổng chất lượng chặn (giữ lịch sử để so sánh); `nessie_tag` = tag Nessie của lần xuất bản |
+| `gold.feature_drift` | PSI từng đặc trưng và điểm gian lận: TRAIN so với cả TEST và với từng tháng của TEST (log in `CANH BAO DRIFT` khi PSI > 0,25) |
 
 Chạy lại bao nhiêu lần cũng được: 3 bảng đầu được thay nguyên khối trong một commit Iceberg, `model_metrics` thêm dòng mới.
 
@@ -384,6 +374,19 @@ docker compose --profile jobs run --rm spark-tools spark-sql \
 ```
 
 Danh sách tag: giao diện Nessie http://localhost:19120.
+
+---
+
+### Challenger EBM (tùy chọn)
+
+So scorecard (champion) với một mô hình "glassbox" mạnh hơn — EBM, Explainable Boosting Machine — trên cùng đặc trưng, cùng tỷ lệ cảnh báo, cùng TEST:
+
+```bash
+docker compose --profile jobs build challenger      # lần đầu, image riêng có numpy / pandas / interpret
+docker compose --profile jobs run --rm challenger   # ~2 phút
+```
+
+Kết quả ghi vào `gold.challenger_metrics` (champion và challenger mỗi lần chạy) và `gold.challenger_terms` (mức quan trọng từng thành phần, kể cả tương tác cặp như `hour_of_day & secs_since_prev`). Champion vẫn là scorecard; challenger cho biết còn bỏ ngỏ bao nhiêu.
 
 ---
 
@@ -470,6 +473,8 @@ Dashboard nằm trong `superset/` dạng YAML. Sửa trên giao diện xong: `ba
 | Bật / tắt dashboard | `docker compose --profile bi up -d` / `docker compose --profile bi stop` |
 | Lưu dashboard vừa sửa trên giao diện về code | `bash scripts/xuat_dashboard.sh` |
 | Bật / tắt Airflow | `docker compose --profile airflow up -d` / `docker compose --profile airflow stop` |
+| Chạy luồng realtime bằng 1 job gộp (ít RAM hơn) | `docker compose --profile realtime1 up -d` (thay cho `--profile realtime`) |
+| So scorecard với challenger EBM | `make challenger` |
 | Xem DAG có lỗi nạp không | `docker exec airflow airflow dags list-import-errors` |
 | Gỡ một mẻ streaming bị kẹt (tràn bộ nhớ lặp lại) | `bash scripts/go_me_ket.sh` |
 | Mở Spark SQL để thử | `docker compose --profile jobs run --rm spark-tools spark-sql` |
@@ -523,7 +528,8 @@ Real-time-Banking-Lakehouse/
 │   ├── trino/                      # catalog/iceberg.properties, jvm.config (heap 2 GB)
 │   ├── dbt/Dockerfile              # Image dbt-core + dbt-trino
 │   ├── superset/                   # Dockerfile (Superset 6.1 + driver Trino), superset_config.py, init.sh
-│   └── airflow/Dockerfile          # Airflow 3.3.2 + provider Docker
+│   ├── airflow/Dockerfile          # Airflow 3.3.2 + provider Docker
+│   └── challenger/Dockerfile       # Python + interpret (EBM) + PyIceberg cho challenger
 ├── dbt/                            # Dự án dbt: models/marts/*.sql, tests/ (đối soát, cổng chất lượng)
 ├── airflow/dags/lakehouse_dags.py   # 3 DAG trong 1 file (Airflow 2.4+ và 3.x)
 ├── superset/                       # Dashboard dạng code: database, 7 dataset, 12 chart, 1 dashboard (YAML)
@@ -531,6 +537,7 @@ Real-time-Banking-Lakehouse/
 ├── spark_jobs/
 │   ├── bronze_ingestion.py         # Stream: Kafka -> Bronze + DLQ
 │   ├── silver_transformation.py    # Stream: Kafka -> Silver
+│   ├── stream_ingestion.py         # Stream GỘP (profile realtime1): Kafka -> MERGE Bronze + DLQ + Silver
 │   ├── batch_backfill.py           # Batch: CSV lịch sử -> Bronze + DLQ + Silver (MERGE)
 │   ├── gold_scoring.py             # Batch: Silver -> đặc trưng, scorecard, cảnh báo, đánh giá
 │   ├── iceberg_maintenance.py      # Batch: gộp file nhỏ, đo trước/sau -> ops.maintenance_log
@@ -542,7 +549,8 @@ Real-time-Banking-Lakehouse/
 │       ├── gold.py                 # Đặc trưng theo thẻ, WoE, chấm điểm, precision/recall/AUC/AP
 │       ├── versioning.py           # Tag Nessie cho mỗi lần xuất bản Gold, giữ N tag gần nhất
 │       └── streaming.py            # Đọc Kafka, in tiến độ (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ)
-├── tests/                          # 44 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 2 unit test dbt + dữ liệu mẫu tự sinh
+├── tests/                          # 52 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 2 unit test dbt + dữ liệu mẫu tự sinh
+├── ml/                             # Challenger EBM (challenger_ebm.py) + thước đo Python thuần (metrics.py)
 ├── Makefile                        # Lệnh tắt: make help / up / test / demo / gold / dbt / reset
 ├── sql/                            # check_bronze / check_silver / check_gold / check_marts cho Trino
 └── scripts/
@@ -567,6 +575,7 @@ Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dư
 | http://localhost:8088 | Superset — admin / admin |
 | http://localhost:8089 | Airflow riêng của dự án (không cần đăng nhập — chỉ dùng trên máy cá nhân) |
 | http://localhost:4040 / 4041 / 4042 / 4043 / 4044 | Spark UI của Bronze / Silver / backfill / gold / maintenance |
+| http://localhost:4045 | Spark UI của job stream gộp (profile `realtime1`) |
 | localhost:9092 | Kafka (cho chương trình chạy trên máy bạn) |
 
 ## Lộ trình
@@ -580,95 +589,8 @@ Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dư
 - [x] **Giai đoạn 5.2** — DAG bảo trì tự dừng stream an toàn (đợi mẻ dở xong rồi mới compaction), Nessie GC hằng tuần, một pool Spark cho mọi DAG
 - [x] **Giai đoạn 5.3** — Trọng số scorecard bằng hồi quy logistic trên WoE, ngưỡng chọn trên tập validation: TEST precision 0,71 → 0,80, recall 0,71 → 0,76, AP 0,79 → 0,84
 - [x] **Giai đoạn 5.4** — Phiên bản hóa scorecard (tag Nessie mỗi lần chạy), dbt `on_table_exists: replace` + freshness + contract + unit test, `make demo` không cần Kaggle (CI chạy ở job `e2e`)
+- [x] **Giai đoạn 5.5 (Đợt 3)** — Job stream gộp exactly-once bằng MERGE (profile `realtime1`), drift PSI theo tháng, challenger EBM
+- [ ] Để sau, chỉ khi cần: đổi catalog Nessie sang Iceberg JDBC
 - [ ] **Giai đoạn 6** — CD (đẩy image lên GHCR), benchmark trước/sau bảo trì, hoàn thiện README
 
-## Nhật ký cải tiến
-
-Ghi lại từng đợt cải tiến sau Giai đoạn 5: thay đổi gì, vì sao, và kết quả đo trước/sau. Các con số mô hình đều đo trên **TEST** (6 tháng cuối 2020, 555.719 giao dịch, 2.145 vụ gian lận) mà mô hình chưa từng thấy; mọi lựa chọn được quyết định trước trên tập validation tách từ TRAIN.
-
-### Giai đoạn 5.1 — Bảo mật, cổng chất lượng, đặc trưng `spend_24h`
-
-| Thay đổi | Trước | Sau |
-| --- | --- | --- |
-| Cổng của các service | Mở trên mọi địa chỉ mạng (`0.0.0.0`): máy khác cùng LAN/wifi vào được Airflow (giữ `docker.sock` = quyền root) | Chỉ mở cho `127.0.0.1` |
-| Mật khẩu kho S3, Postgres của Airflow | Viết cứng trong `docker-compose.yml` và `iceberg.properties` | Đọc từ `.env` (`S3_ACCESS_KEY`, `S3_SECRET_KEY`, `AIRFLOW_DB_PASSWORD`); để trống = mặc định cũ |
-| Đặc trưng | 8 đặc trưng; `amount_sum_24h` tính nhưng không dùng | Thêm `spend_24h` (tổng tiền thẻ tiêu trong 24 giờ trước) |
-| Precision / recall / AP trên TEST | 0,62 / 0,62 / 0,66 | 0,71 / 0,71 / 0,79 |
-| Thước đo | Precision, recall, F1, ROC-AUC | Thêm Average Precision và precision@20/ngày |
-| Mô hình tệ đi | Vẫn ghi đè bảng gold, dbt báo đỏ sau đó | Job gold dừng **trước** khi ghi đè; lần chạy ghi vào `model_metrics` với `published = false`; dashboard giữ lần đạt gần nhất |
-| Log streaming | Chỉ số bản ghi đọc được | Thêm thời gian xử lý mẻ, số tin Kafka còn dồn, số bản ghi bị watermark loại |
-| Khác | CI cài pyspark 3.5.6; `producer.py` không dùng; tên file chart mất chữ "Đ" | CI cài 3.5.9 như image; xóa `producer.py`; `xuat_dashboard.sh` giữ chữ "Đ" |
-
-### Giai đoạn 5.2 — Bảo trì an toàn, pool Spark, Nessie GC
-
-| Thay đổi | Trước | Sau |
-| --- | --- | --- |
-| DAG `lakehouse_maintenance` | Chỉ chạy `compact_tables`, **không dừng stream** dù job bảo trì yêu cầu | `pause_streams` → `compact_tables` → `resume_streams` → `nessie_gc` |
-| Mẻ streaming bị dừng giữa chừng | Không kiểm tra: compaction chen vào có thể làm mẻ chạy lại bị ghi trùng | Kiểm tra checkpoint 4 query; mẻ dở thì bật lại stream cho làm xong rồi mới compaction |
-| Nhiều job Spark cùng lúc | Daily, backfill, bảo trì có thể chạy trùng giờ → tràn RAM máy 16 GB | Một pool `lakehouse_spark` 1 slot cho mọi task Spark |
-| File cũ trên kho S3 | README ghi "Nessie GC lo" nhưng không có GC nào chạy → ổ đĩa đầy dần | Service `nessie-gc` hằng tuần, giữ lịch sử 7 ngày (`NESSIE_GC_CUTOFF`); thử thật: xóa 25 file thừa, bảng vẫn đọc đủ |
-
-### Giai đoạn 5.3 — Trọng số scorecard bằng hồi quy logistic, ngưỡng chọn trên validation
-
-| Thay đổi | Trước | Sau |
-| --- | --- | --- |
-| Điểm | Tổng WoE, mọi đặc trưng trọng số 1 → đặc trưng tương quan bị đếm đôi | Σ trọng số × WoE, trọng số = hồi quy logistic trên các cột WoE; đặc trưng sai dấu bị bỏ (`txn_count_1h`, `amount_vs_30d`) |
-| Chọn ngưỡng | Trên chính TRAIN vừa học (lạc quan) | Trên validation 21/04 → 21/06/2020 với mô hình học trên phần TRAIN trước đó |
-| Chọn mô hình trên validation (AP) | 0,835 | 0,890 |
-| Precision / recall / AP trên TEST | 0,71 / 0,71 / 0,79 | **0,80 / 0,76 / 0,84** |
-| Bảng `gold.scorecard` | WoE, IV | Thêm `weight`, `points`; đổi cột thì job tự thay bảng trong một commit |
-| Thời gian job gold | ~1 phút | ~2,7 phút (học 2 lần: cho validation và cho mô hình cuối) |
-### Giai đoạn 5.4 — Phiên bản hóa Gold, dbt an toàn hơn, chạy thử không cần Kaggle
-
-| Thay đổi | Trước | Sau |
-| --- | --- | --- |
-| Phiên bản mô hình | `gold.scorecard` bị ghi đè mỗi lần chạy, không biết cảnh báo do bản scorecard nào sinh ra | Cột `run_id` ở `transaction_features`, `fraud_alerts`, `scorecard`; mỗi lần xuất bản gắn tag Nessie `gold-<thời gian>-<run_id>` (ghi vào `model_metrics.nessie_tag`), giữ 10 tag gần nhất. Thử thật: sửa bảng trên `main` (170 → 146 dòng), đọc qua tag vẫn đủ 170 dòng |
-| dbt thay bảng | `on_table_exists: drop` — trong lúc build, dashboard thấy bảng biến mất; build lỗi giữa chừng thì mất mart | `replace` (`CREATE OR REPLACE` của Iceberg, một commit); thử thật 3 lần liên tiếp trên bảng đã có |
-| Kiểu cột mart dashboard đọc | Đổi kiểu trong SQL thì dashboard vỡ âm thầm | Contract cho `kpi_summary`, `fct_daily_fraud`; thử cố ý đổi kiểu một cột → dbt chặn build |
-| Logic SQL | Chỉ có data test trên dữ liệu thật | 2 unit test dbt (mức rủi ro thẻ; KPI đọc lần đã xuất bản); thử cố ý bỏ điều kiện `published` → unit test báo đỏ |
-| Độ tươi dữ liệu | Tính tay trong `kiem_tra.sh` | `dbt source freshness` (cảnh báo sau 6 giờ với Bronze/Silver, 26 giờ với `model_metrics`), task `dbt_freshness` trong DAG daily |
-| Chạy thử | Phải có tài khoản Kaggle, tải 480 MB | `make demo`: dữ liệu tự sinh có quy luật gian lận, cả pipeline batch ~10 phút, precision khoảng 0,71 · recall 0,71; CI chạy ở job `e2e`; tự dừng nếu máy đã có dữ liệu thật |
-| Lệnh tắt | Gõ `docker compose --profile ... run --rm ...` | `Makefile`: `make help / up / test / demo / gold / dbt / gc / check / reset` |
-
 > Mật khẩu mặc định `admin / password` chỉ dùng cho môi trường học tập trên máy cá nhân, và mọi cổng chỉ mở cho `127.0.0.1`. Đổi trong `.env` (xem `.env.example`).
-
----
-
-## Phụ lục — Hướng dẫn cũ (giữ lại để tham khảo)
-
-Các mục dưới đây là hướng dẫn của bản phát hành dạng file zip, trước khi dự án lên GitHub. Cách cài hiện tại là `git clone` (Bước 1); bản cũ đang chạy thì `git pull`.
-
-### Nâng cấp từ Giai đoạn 1 (bạn đang có bản cũ chạy được)
-
-Schema bảng đổi hoàn toàn, nên xóa dữ liệu cũ và chạy lại:
-
-```bash
-cd ~/realtime-banking-lakehouse4
-unzip -o ~/Downloads/realtime-banking-lakehouse.zip -d .        # đè code mới, GIỮ file .env
-cd realtime-banking-lakehouse
-ls datasets/sparkov                                               # phải thấy fraudTrain.csv, fraudTest.csv
-docker compose --profile realtime --profile jobs down -v --remove-orphans
-docker compose --profile realtime --profile jobs build producer  # chỉ producer cần build lại
-docker compose up -d
-```
-
-Sau đó làm tiếp từ **Bước 3**.
-
-### Bước 1 bản cũ — lấy code từ file zip
-
-```bash
-mkdir -p ~/realtime-banking-lakehouse4 && cd ~/realtime-banking-lakehouse4
-unzip -o ~/Downloads/realtime-banking-lakehouse.zip -d .
-cd realtime-banking-lakehouse
-```
-
-### Bước 11 — Đẩy lên GitHub
-
-```bash
-git add .
-git status            # KHÔNG được thấy .env hay datasets/
-git commit -m "Giai doan 5: dashboard Superset dang code, do do tre p50/p95"
-git push
-```
-
-Mỗi lần push, GitHub Actions tự chạy lint, unit test và kiểm tra `docker-compose.yml` (tab **Actions**).

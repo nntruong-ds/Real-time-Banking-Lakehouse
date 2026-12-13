@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install flake8==7.1.1
-      - run: flake8 --max-line-length 100 spark_jobs data_generator tests airflow/dags scripts
+      - run: flake8 --max-line-length 100 spark_jobs data_generator tests airflow/dags scripts ml
 
   test:
     name: Unit test (PySpark 3.5 local)

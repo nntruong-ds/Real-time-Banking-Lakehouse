@@ -307,6 +307,51 @@ def scorecard_with_weights(scorecard_rows: list, weights: dict) -> list:
     return out
 
 
+PSI_WARN = 0.25          # PSI > 0.25: phân phối đã đổi đáng kể (0.1-0.25: đổi vừa, < 0.1: ổn)
+
+
+def add_score_decile(scored: DataFrame, train_edges: list) -> DataFrame:
+    """Cột bin_score_decile: điểm rơi vào thập phân vị nào của điểm TRAIN (để đo drift của điểm)."""
+    return scored.withColumn("bin_score_decile", bin_by_edges(
+        F.col("score"), train_edges, [f"d{i:02d}" for i in range(1, len(train_edges) + 2)]))
+
+
+def feature_drift(scored: DataFrame, features: list) -> DataFrame:
+    """PSI (Population Stability Index) của từng đặc trưng: so phân phối các ô trên TRAIN với
+    toàn bộ TEST và với TỪNG THÁNG của TEST.
+
+        PSI = Σ_ô (p_thực − p_kỳ_vọng) × ln(p_thực / p_kỳ_vọng)
+
+    p_kỳ_vọng = tỷ lệ giao dịch TRAIN rơi vào ô, p_thực = tỷ lệ của giai đoạn đang xét. Ô vắng
+    ở một bên được làm trơn (+0.5) để PSI hữu hạn. Scorecard học trên TRAIN mà dữ liệu mới
+    trôi xa (PSI lớn) thì điểm không còn đáng tin -> cần học lại.
+    Trả về DataFrame (feature, period, n, psi) với period = 'test' hoặc 'yyyy-MM'.
+    """
+    pairs = F.array(*[F.struct(F.lit(n).alias("feature"), F.col(f"bin_{n}").alias("bin"))
+                      for n in features])
+    test_rows = scored.where("split = 'test'")
+    periods = (test_rows.withColumn("period", F.lit("test"))
+               .unionByName(test_rows.withColumn("period", F.date_format("event_time", "yyyy-MM"))))
+    actual = (periods.select("period", F.explode(pairs).alias("p"))
+              .groupBy("period", F.col("p.feature").alias("feature"), F.col("p.bin").alias("bin"))
+              .agg(F.count(F.lit(1)).alias("n_act")))
+    expected = (scored.where("split = 'train'").select(F.explode(pairs).alias("p"))
+                .groupBy(F.col("p.feature").alias("feature"), F.col("p.bin").alias("bin"))
+                .agg(F.count(F.lit(1)).alias("n_exp")))
+    per_period = Window.partitionBy("period", "feature")
+    grid = (actual.select("period", "feature").distinct()
+            .join(expected, "feature")
+            .join(actual, ["period", "feature", "bin"], "full_outer")
+            .fillna(0, ["n_act", "n_exp"]))
+    k = F.count(F.lit(1)).over(per_period)
+    p_act = (F.col("n_act") + 0.5) / (F.sum("n_act").over(per_period) + 0.5 * k)
+    p_exp = (F.col("n_exp") + 0.5) / (F.sum("n_exp").over(per_period) + 0.5 * k)
+    return (grid.withColumn("part", (p_act - p_exp) * F.log(p_act / p_exp))
+            .groupBy("period", "feature")
+            .agg(F.sum("n_act").alias("n"), F.round(F.sum("part"), 4).alias("psi"))
+            .select("feature", "period", "n", "psi"))
+
+
 def information_values(scorecard_rows: list) -> list:
     """[(feature, iv)] xếp từ mạnh tới yếu."""
     iv = {r["feature"]: float(r["iv"]) for r in scorecard_rows}

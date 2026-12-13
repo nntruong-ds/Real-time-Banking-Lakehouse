@@ -1,6 +1,6 @@
 # Lệnh tắt cho các việc hay làm. Mỗi lệnh chỉ gọi docker compose / script có sẵn (xem README).
 #   make help
-.PHONY: help up down test demo backfill gold dbt maintenance gc check lint reset
+.PHONY: help up down test demo backfill gold dbt maintenance challenger gc check lint reset
 
 help:           ## Liệt kê các lệnh
 	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-12s %s\n", $$1, $$2}'
@@ -29,6 +29,9 @@ dbt:            ## dbt build: mart + test đối soát + unit test + contract
 maintenance:    ## Gộp file nhỏ Iceberg (tắt realtime trước)
 	docker compose --profile jobs run --rm maintenance
 
+challenger:     ## Challenger EBM so với scorecard trên TEST
+	docker compose --profile jobs run --rm challenger
+
 gc:             ## Nessie GC: xóa file không còn commit nào dùng
 	docker compose --profile jobs run --rm nessie-gc
 
@@ -36,7 +39,7 @@ check:          ## Kiểm tra sức khỏe toàn hệ thống
 	bash scripts/kiem_tra.sh
 
 lint:           ## flake8 giống CI (cần: pip install flake8==7.1.1)
-	python3 -m flake8 --max-line-length 100 spark_jobs data_generator tests airflow/dags scripts
+	python3 -m flake8 --max-line-length 100 spark_jobs data_generator tests airflow/dags scripts ml
 
 reset:          ## XÓA SẠCH dữ liệu (hỏi xác nhận)
 	bash scripts/reset.sh

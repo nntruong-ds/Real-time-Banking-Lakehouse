@@ -10,9 +10,10 @@ import pytest
 from pyspark.sql import functions as F
 
 import common.gold as gold
-from common.gold import (FEATURE_NAMES, _solve, add_bins, apply_scorecard, average_precision,
+from common.gold import (FEATURE_NAMES, _solve, add_bins, add_score_decile, apply_scorecard,
+                         average_precision,
                          bin_by_edges, bin_counts, card_features, choose_threshold, evaluate,
-                         fit_feature_weights, fit_logistic, information_values,
+                         feature_drift, fit_feature_weights, fit_logistic, information_values,
                          precision_at_k_daily, prf, roc_auc, thresholds_for_rates,
                          train_scorecard, with_split, woe_columns)
 from common.tables import dedup_batch, to_silver, valid_rows
@@ -248,3 +249,35 @@ def test_end_to_end_on_sample_data(spark, key):
     assert set(roc_auc(scored)) == {"train", "test"}
     assert all(0.0 <= v <= 1.0 for v in average_precision(scored).values() if v is not None)
     assert scored.where("score IS NULL").count() == 0
+
+
+# ------------------------------------------------------------------ drift (PSI) ---
+def test_feature_drift_psi(spark):
+    def rows(split, month, bins):
+        return [(split, datetime(2020, month, 5), b) for b in bins]
+    data = (rows("train", 1, ["a"] * 50 + ["b"] * 50)
+            + rows("test", 7, ["a"] * 50 + ["b"] * 50)       # tháng 7: giống hệt TRAIN
+            + rows("test", 8, ["a"] * 90 + ["b"] * 10))      # tháng 8: lệch hẳn về ô "a"
+    df = spark.createDataFrame(data, "split string, event_time timestamp, bin_f string")
+    got = {r.period: r for r in feature_drift(df, ["f"]).collect()}
+    assert got["2020-07"].psi == pytest.approx(0.0, abs=1e-4)
+    assert got["2020-07"].n == 100 and got["test"].n == 200
+    # công thức, có làm trơn +0.5 mỗi ô: p = (n + 0.5) / (100 + 0.5 * 2 ô)
+    act, exp = [90.5 / 101, 10.5 / 101], [50.5 / 101, 50.5 / 101]
+    want = sum((a - e) * math.log(a / e) for a, e in zip(act, exp))
+    assert got["2020-08"].psi == pytest.approx(want, abs=1e-4)
+    assert 0 < got["test"].psi < got["2020-08"].psi
+
+
+def test_feature_drift_handles_bin_missing_on_one_side(spark):
+    data = ([("train", datetime(2020, 1, 1), "a")] * 10
+            + [("test", datetime(2020, 7, 1), "new_bin")] * 10)
+    df = spark.createDataFrame(data, "split string, event_time timestamp, bin_f string")
+    psi = {r.period: r.psi for r in feature_drift(df, ["f"]).collect()}
+    assert psi["test"] > 1.0                      # hoàn toàn khác -> PSI rất lớn, vẫn hữu hạn
+
+
+def test_add_score_decile(spark):
+    df = spark.createDataFrame([(0.5,), (3.0,), (99.0,)], "score double")
+    got = [r.bin_score_decile for r in add_score_decile(df, [1.0, 2.0]).collect()]
+    assert got == ["d01", "d03", "d03"]

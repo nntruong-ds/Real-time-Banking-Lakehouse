@@ -74,7 +74,8 @@ def test_unfinished_batches_parses_checkpoint_report(monkeypatch):
     assert mod.unfinished_batches("") == {}
     # mọi checkpoint được kiểm tra đều thuộc một container streaming
     assert {cp for cps in mod.STREAMS.values() for cp in cps} == {
-        "bronze_transactions", "bronze_dlq_iceberg", "bronze_dlq_kafka", "silver_from_kafka"}
+        "bronze_transactions", "bronze_dlq_iceberg", "bronze_dlq_kafka", "silver_from_kafka",
+        "lakehouse_stream"}
 
 
 def _load_dag_module():

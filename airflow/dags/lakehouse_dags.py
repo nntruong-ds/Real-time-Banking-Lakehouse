@@ -53,6 +53,7 @@ SPARK_POOL = os.environ.get("LAKEHOUSE_SPARK_POOL", "default_pool")
 STREAMS = {
     "bronze-stream": ["bronze_transactions", "bronze_dlq_iceberg", "bronze_dlq_kafka"],
     "silver-stream": ["silver_from_kafka"],
+    "lakehouse-stream": ["lakehouse_stream"],          # chế độ gộp (profile realtime1)
 }
 CHECKPOINT_DIR = "/opt/spark/checkpoints"
 NETWORK = os.environ.get("LAKEHOUSE_NETWORK", "lakehouse")

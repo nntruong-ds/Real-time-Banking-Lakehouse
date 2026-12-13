@@ -45,6 +45,8 @@ sources:
                     values: ["train", "test"]
       - name: fraud_alerts
         description: Giao dịch bị cảnh báo (điểm >= ngưỡng)
+      - name: feature_drift
+        description: PSI từng đặc trưng và điểm gian lận, TRAIN so với TEST và từng tháng của TEST
       - name: model_metrics
         description: Precision/recall/AUC/Average Precision mỗi lần chạy job gold (published = false là lần bị cổng chất lượng chặn)
         # Job gold chạy hằng ngày (DAG lakehouse_daily): hơn 26 giờ chưa có lần chạy mới -> cảnh báo

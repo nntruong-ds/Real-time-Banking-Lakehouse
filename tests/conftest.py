@@ -4,7 +4,7 @@ import sys
 import pytest
 
 HERE = os.path.dirname(__file__)
-for sub in ("../spark_jobs", "../data_generator", "."):
+for sub in ("../spark_jobs", "../data_generator", "../ml", "."):
     sys.path.insert(0, os.path.abspath(os.path.join(HERE, sub)))
 
 
