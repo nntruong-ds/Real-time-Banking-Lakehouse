@@ -5,13 +5,14 @@ Spark job Gold — đặc trưng theo thẻ + chấm điểm gian lận (scoreca
         │  card_features(): đếm/tổng/trung bình theo thẻ, chỉ nhìn về quá khứ
         ▼
     chia TRAIN (trước SPLIT_TIME) / TEST (từ SPLIT_TIME)
-        │  train_scorecard(): học WoE trên TRAIN
-        │  apply_scorecard(): điểm + lý do cho MỌI giao dịch
-        │  chọn ngưỡng trên TRAIN (F1 cao nhất), đo precision/recall/AUC/AP trên TEST
+        │  chọn tỷ lệ cảnh báo trên VALIDATION (2 tháng cuối TRAIN, mô hình học trên phần trước)
+        │  train_scorecard() + fit_feature_weights(): học WoE + trọng số trên TOÀN BỘ TRAIN
+        │  apply_scorecard(): điểm = Σ trọng số × WoE, lý do cho MỌI giao dịch
+        │  đo precision/recall/AUC/AP trên TEST ở đúng tỷ lệ cảnh báo đã chọn
         │  CỔNG CHẤT LƯỢNG: TEST dưới ngưỡng tối thiểu -> KHÔNG ghi đè 3 bảng dưới, job báo lỗi
         ▼
     lakehouse.gold.transaction_features   mọi giao dịch: đặc trưng, điểm, lý do, có cảnh báo không
-    lakehouse.gold.scorecard              bảng điểm: (đặc trưng, ô) -> WoE, IV
+    lakehouse.gold.scorecard              bảng điểm: (đặc trưng, ô) -> WoE, IV, trọng số, points
     lakehouse.gold.fraud_alerts           giao dịch bị cảnh báo (hàng đợi cho người duyệt)
     lakehouse.gold.model_metrics          kết quả đánh giá, MỖI lần chạy thêm dòng mới
 
@@ -35,8 +36,9 @@ from pyspark.sql import types as T
 
 from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURES, add_bins, apply_scorecard,
                          average_precision, card_features, choose_threshold, evaluate,
-                         information_values, precision_at_k_daily, roc_auc,
-                         thresholds_for_rates, train_scorecard, with_split)
+                         fit_feature_weights, information_values, precision_at_k_daily,
+                         roc_auc, scorecard_with_weights, thresholds_for_rates,
+                         train_scorecard, with_split, woe_columns)
 from common.tables import SILVER_TABLE
 
 GOLD_NS = "lakehouse.gold"
@@ -44,9 +46,13 @@ FEATURES_TABLE = f"{GOLD_NS}.transaction_features"
 SCORECARD_TABLE = f"{GOLD_NS}.scorecard"
 ALERTS_TABLE = f"{GOLD_NS}.fraud_alerts"
 METRICS_TABLE = f"{GOLD_NS}.model_metrics"
+SCORECARD_COLS = ["feature", "bin", "n_total", "n_fraud", "fraud_rate", "woe", "iv",
+                  "weight", "points"]
 
 # Ranh giới giữa fraudTrain.csv (kết thúc 21/06/2020 12:13) và fraudTest.csv (bắt đầu 12:14)
 SPLIT_TIME = os.getenv("SPLIT_TIME", "2020-06-21 12:14:00")
+# 2 tháng cuối TRAIN làm VALIDATION để chọn tỷ lệ cảnh báo (ngưỡng)
+VALID_START = os.getenv("VALID_START", "2020-04-21 00:00:00")
 # Cổng chất lượng: cùng mức với dbt_project.yml -> vars (min_precision, min_recall)
 MIN_TEST_PRECISION = float(os.getenv("MIN_TEST_PRECISION", "0.5"))
 MIN_TEST_RECALL = float(os.getenv("MIN_TEST_RECALL", "0.5"))
@@ -99,10 +105,19 @@ def replace_table(spark, df, table: str, partition_by_month: bool = True) -> Non
 
     Lần đầu: tạo bảng. Các lần sau: ghi đè mọi dòng (overwrite với điều kiện TRUE) —
     một commit bình thường, không phải tạo lại bảng, nên lịch sử snapshot vẫn còn.
-    Nếu sau này đổi cột của bảng: DROP TABLE bảng đó trong Trino rồi chạy lại job.
+    Cột đổi so với bảng đang có (phiên bản code mới): thay cả định nghĩa bảng lẫn dữ liệu
+    trong một commit (CREATE OR REPLACE), vẫn giữ lịch sử.
     """
     if spark.catalog.tableExists(table):
-        df.writeTo(table).overwrite(F.lit(True))
+        if spark.table(table).columns == df.columns:
+            df.writeTo(table).overwrite(F.lit(True))
+            return
+        log(f"{table}: cot thay doi -> CREATE OR REPLACE")
+        w = (df.writeTo(table).using("iceberg")
+             .tableProperty("write.parquet.compression-codec", "zstd"))
+        if partition_by_month:
+            w = w.partitionedBy(F.months("event_time"))
+        w.createOrReplace()
         return
     w = (df.writeTo(table).using("iceberg")
          .tableProperty("write.parquet.compression-codec", "zstd"))
@@ -131,6 +146,12 @@ def quality_gate(test_chosen) -> list:
     return fails
 
 
+def learn(df) -> tuple:
+    """WoE + trọng số đặc trưng học trên df. Trả về (dòng scorecard, {đặc trưng: trọng số})."""
+    rows = train_scorecard(df).collect()
+    return rows, fit_feature_weights(woe_columns(df, rows))
+
+
 def main():
     started = time.time()
     run_id = str(uuid.uuid4())
@@ -153,27 +174,54 @@ def main():
         raise SystemExit("[gold] TRAIN khong co giao dich gian lan nao -> chua hoc duoc. "
                          "Da chay backfill (Buoc 2.7) chua?")
 
-    # 2. Scorecard (chỉ học trên TRAIN) ------------------------------------------
-    scorecard_rows = train_scorecard(binned.where("split = 'train'")).collect()
+    train = binned.where("split = 'train'")
+
+    # 2. Chọn tỷ lệ cảnh báo trên VALIDATION --------------------------------------
+    #    Học trên TRAIN trước VALID_START, chọn tỷ lệ có F1 cao nhất trên phần TRAIN từ
+    #    VALID_START: không chọn ngưỡng trên chính dữ liệu vừa học (lạc quan quá).
+    in_valid = F.col("event_time") >= F.to_timestamp(F.lit(VALID_START))
+    tv = train.withColumn("split", F.when(in_valid, "valid").otherwise("fit"))
+    n_valid_fraud = tv.where("split = 'valid'").agg(F.sum("is_fraud")).first()[0] or 0
+    metrics_v, aucs_v, aps_v, p_at_k_v = [], {}, {}, {}
+    if n_valid_fraud:
+        rows_v, weights_v = learn(tv.where("split = 'fit'"))
+        scored_v = apply_scorecard(tv, rows_v, weights_v).persist(StorageLevel.DISK_ONLY)
+        metrics_v = [m for m in evaluate(scored_v, thresholds_for_rates(
+            scored_v.where("split = 'fit'"), ALERT_RATES)) if m["split"] == "valid"]
+        aucs_v, aps_v = roc_auc(scored_v), average_precision(scored_v)
+        p_at_k_v = precision_at_k_daily(scored_v, REVIEW_PER_DAY)
+        scored_v.unpersist()
+        chosen_rate = choose_threshold(metrics_v, split="valid")["target_alert_rate"]
+        log(f"Ty le canh bao chon tren VALIDATION (tu {VALID_START}, F1 cao nhat): "
+            f"{chosen_rate:.2%}")
+    else:
+        chosen_rate = None
+        log(f"VALIDATION (tu {VALID_START}) khong co gian lan -> chon nguong tren TRAIN")
+
+    # 3. Scorecard + trọng số học trên TOÀN BỘ TRAIN ------------------------------
+    scorecard_rows, weights = learn(train)
     log(f"Scorecard: {len(FEATURES)} dac trung, {len(scorecard_rows)} o. "
-        "Suc manh (IV) tung dac trung:")
+        "Suc manh (IV) va trong so (hoi quy logistic tren WoE) tung dac trung:")
     for name, iv in information_values(scorecard_rows):
         level = ("manh" if iv > 0.3 else "trung binh" if iv >= 0.1
                  else "yeu" if iv >= 0.02 else "vo dung")
-        log(f"   {name:<16} IV = {iv:7.3f}  ({level})")
+        note = "  (bo: trung thong tin voi dac trung khac)" if not weights[name] else ""
+        log(f"   {name:<16} IV = {iv:7.3f}  ({level:<10}) trong so {weights[name]:6.3f}{note}")
 
-    scored = apply_scorecard(binned, scorecard_rows).persist(StorageLevel.DISK_ONLY)
+    scored = apply_scorecard(binned, scorecard_rows, weights).persist(StorageLevel.DISK_ONLY)
 
-    # 3. Chọn ngưỡng trên TRAIN, đo trên TEST ------------------------------------
+    # 4. Ngưỡng = phân vị điểm TRAIN ở tỷ lệ đã chọn; đo trên TEST ------------------
     thresholds = thresholds_for_rates(scored.where("split = 'train'"), ALERT_RATES)
     metrics = evaluate(scored, thresholds)
     aucs = roc_auc(scored)
     aps = average_precision(scored)
     p_at_k = precision_at_k_daily(scored, REVIEW_PER_DAY)
-    chosen = choose_threshold(metrics)
-    threshold, chosen_rate = chosen["threshold"], chosen["target_alert_rate"]
-    log(f"Nguong chon tren TRAIN (F1 cao nhat): score >= {threshold:.3f} "
-        f"(canh bao ~{chosen['alert_rate']:.2%} giao dich train)")
+    if chosen_rate is None:
+        chosen_rate = choose_threshold(metrics)["target_alert_rate"]
+    chosen = next(m for m in metrics
+                  if m["split"] == "train" and m["target_alert_rate"] == chosen_rate)
+    threshold = chosen["threshold"]
+    log(f"Nguong: score >= {threshold:.3f} (canh bao ~{chosen['alert_rate']:.2%} giao dich train)")
 
     log("Bang danh doi tren TEST (du lieu scorecard CHUA TUNG thay):")
     log(f"   {'canh bao':>9} {'precision':>10} {'recall':>8} {'F1':>6}  nguong")
@@ -185,7 +233,12 @@ def main():
     test_chosen = next((m for m in metrics
                         if m["split"] == "test" and m["target_alert_rate"] == chosen_rate), None)
 
-    # 4. Cổng chất lượng: không đạt thì chỉ ghi lịch sử, giữ nguyên bảng gold cũ ------
+    # 5. Cổng chất lượng: không đạt thì chỉ ghi lịch sử, giữ nguyên bảng gold cũ ------
+    #    model_metrics: dòng train / test của mô hình cuối + dòng valid (mô hình dùng chọn ngưỡng)
+    aucs.update({k: v for k, v in aucs_v.items() if k == "valid"})
+    aps.update({k: v for k, v in aps_v.items() if k == "valid"})
+    p_at_k.update({k: v for k, v in p_at_k_v.items() if k == "valid"})
+
     def record_metrics(published: bool) -> None:
         ensure_metrics_table(spark)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -194,7 +247,7 @@ def main():
                  m["recall"], m["f1"], aucs.get(m["split"]),
                  m["target_alert_rate"] == chosen_rate,
                  aps.get(m["split"]), p_at_k.get(m["split"]), REVIEW_PER_DAY, published)
-                for m in metrics]
+                for m in metrics + metrics_v]
         spark.createDataFrame(rows, METRICS_SCHEMA).writeTo(METRICS_TABLE).append()
 
     fails = quality_gate(test_chosen)
@@ -207,7 +260,7 @@ def main():
                          f"cac bang gold cu, khong ghi de (run_id {run_id[:8]} van ghi vao "
                          f"{METRICS_TABLE}).")
 
-    # 5. Ghi bảng Gold -----------------------------------------------------------
+    # 6. Ghi bảng Gold -----------------------------------------------------------
     final = scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
     keep = (["transaction_id", "card_token", "card_last4", "merchant", "category", "amount",
              "age", "distance_km", "event_time", "is_fraud", "ingest_source", "split"]
@@ -216,11 +269,12 @@ def main():
     replace_table(spark, final.where("is_alert").select(
         "transaction_id", "card_token", "card_last4", "event_time", "merchant", "category",
         "amount", "score", "reasons", "is_fraud", "split"), ALERTS_TABLE)
-    replace_table(spark, spark.createDataFrame(scorecard_rows), SCORECARD_TABLE,
-                  partition_by_month=False)
+    scorecard_df = (spark.createDataFrame(scorecard_with_weights(scorecard_rows, weights))
+                    .select(*SCORECARD_COLS))          # dict -> cột bị xếp theo ABC; giữ thứ tự
+    replace_table(spark, scorecard_df, SCORECARD_TABLE, partition_by_month=False)
     record_metrics(published=True)
 
-    # 6. Tóm tắt -----------------------------------------------------------------
+    # 7. Tóm tắt -----------------------------------------------------------------
     log("=" * 64)
     if test_chosen:
         auc = aucs.get("test")

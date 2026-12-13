@@ -9,10 +9,12 @@ from datetime import datetime, timedelta
 import pytest
 from pyspark.sql import functions as F
 
-from common.gold import (FEATURE_NAMES, add_bins, apply_scorecard, average_precision,
+import common.gold as gold
+from common.gold import (FEATURE_NAMES, _solve, add_bins, apply_scorecard, average_precision,
                          bin_by_edges, bin_counts, card_features, choose_threshold, evaluate,
-                         information_values, precision_at_k_daily, prf, roc_auc,
-                         thresholds_for_rates, train_scorecard, with_split)
+                         fit_feature_weights, fit_logistic, information_values,
+                         precision_at_k_daily, prf, roc_auc, thresholds_for_rates,
+                         train_scorecard, with_split, woe_columns)
 from common.tables import dedup_batch, to_silver, valid_rows
 from helpers import validated_from_events
 from replay import row_to_event
@@ -115,6 +117,64 @@ def test_apply_scorecard_sums_woe_and_explains(spark):
     assert got["y"].reasons == ["age_band=35-45"]       # chỉ giữ lý do có WoE dương
 
 
+def test_apply_scorecard_with_weights(spark):
+    one = [("x", "card_X", 15 * 60, 900, "shopping_net", 1)]                  # 23:00, 900 USD
+    binned = add_bins(card_features(silver(spark, one)))
+    scorecard = [{"feature": "hour", "bin": "23", "woe": 2.0},
+                 {"feature": "category_amount", "bin": "shopping_net|800-1000", "woe": 1.5}]
+    got = apply_scorecard(binned, scorecard, {"hour": 0.5, "category_amount": 2.0}).first()
+    assert got.score == pytest.approx(0.5 * 2.0 + 2.0 * 1.5)
+    # lý do xếp theo ĐÓNG GÓP (trọng số × WoE): category_amount 3.0 trước hour 1.0
+    assert got.reasons == ["category_amount=shopping_net|800-1000", "hour=23"]
+    # đặc trưng vắng trong weights -> trọng số 0, không góp điểm, không thành lý do
+    only_hour = apply_scorecard(binned, scorecard, {"hour": 1.0}).first()
+    assert only_hour.score == pytest.approx(2.0) and only_hour.reasons == ["hour=23"]
+
+
+def test_woe_columns_match_scorecard(spark):
+    one = [("x", "card_X", 15 * 60, 900, "shopping_net", 1)]                  # 23:00, 900 USD
+    binned = add_bins(card_features(silver(spark, one)))
+    row = woe_columns(binned, [{"feature": "hour", "bin": "23", "woe": 2.0}]).first()
+    assert row.woe_hour == 2.0 and row.woe_category_amount == 0.0      # ô chưa học -> 0
+
+
+# ------------------------------------------------------------------ hồi quy logistic -
+def test_solve_small_system():
+    assert _solve([[2.0, 1.0], [1.0, 3.0]], [3.0, 5.0]) == pytest.approx([0.8, 1.4])
+    # phần tử trục bằng 0 -> phải đổi hàng
+    assert _solve([[0.0, 1.0], [1.0, 0.0]], [2.0, 3.0]) == pytest.approx([3.0, 2.0])
+
+
+def test_fit_logistic_matches_closed_form(spark):
+    # Một đặc trưng nhị phân: nghiệm chính xác là log-odds từng nhóm
+    rows = ([(0.0, 0)] * 80 + [(0.0, 1)] * 20 + [(1.0, 0)] * 30 + [(1.0, 1)] * 70)
+    df = spark.createDataFrame(rows, "x double, is_fraud int")
+    b0, coef = fit_logistic(df, ["x"], l2=0.0)
+    assert b0 == pytest.approx(math.log(20 / 80), abs=1e-6)
+    assert coef["x"] == pytest.approx(math.log(70 / 30) - math.log(20 / 80), abs=1e-6)
+    # phạt ridge kéo hệ số về 0
+    _, shrunk = fit_logistic(df, ["x"], l2=50.0)
+    assert 0 < shrunk["x"] < coef["x"]
+
+
+def test_fit_feature_weights_drops_wrong_sign(spark, monkeypatch):
+    # Lần học đầu: txn_count_1h ra hệ số âm (bị đặc trưng khác "giải thích hộ") -> bỏ, học lại
+    calls = []
+
+    def fake_fit(df, cols, label="is_fraud"):
+        calls.append(list(cols))
+        coef = {c: 1.0 for c in cols}
+        if "woe_txn_count_1h" in cols:
+            coef["woe_txn_count_1h"] = -0.3
+        return 0.0, coef
+
+    monkeypatch.setattr(gold, "fit_logistic", fake_fit)
+    w = fit_feature_weights(None)
+    assert len(calls) == 2 and "woe_txn_count_1h" not in calls[1]
+    assert w["txn_count_1h"] == 0.0 and set(w) == set(FEATURE_NAMES)
+    assert all(v == 1.0 for n, v in w.items() if n != "txn_count_1h")
+
+
 # ------------------------------------------------------------------ đánh giá ------
 def test_prf_and_choose_threshold():
     assert prf(8, 2, 8) == pytest.approx((0.8, 0.5, 2 * 0.8 * 0.5 / 1.3))
@@ -176,7 +236,9 @@ def test_end_to_end_on_sample_data(spark, key):
 
     binned = add_bins(with_split(card_features(silver_df), split_time)).cache()
     scorecard = train_scorecard(binned.where("split = 'train'")).collect()
-    scored = apply_scorecard(binned, scorecard).cache()
+    weights = fit_feature_weights(woe_columns(binned.where("split = 'train'"), scorecard))
+    assert set(weights) == set(FEATURE_NAMES) and all(w >= 0 for w in weights.values())
+    scored = apply_scorecard(binned, scorecard, weights).cache()
     thresholds = thresholds_for_rates(scored.where("split = 'train'"), [0.05, 0.1])
     metrics = evaluate(scored, thresholds)
 

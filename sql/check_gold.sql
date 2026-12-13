@@ -7,7 +7,8 @@
 -- 1. Các bảng Gold
 SHOW TABLES FROM iceberg.gold;
 
--- 2. KẾT QUẢ của lần chạy mới nhất, ở ngưỡng đã chọn (con số để ghi CV là dòng 'test')
+-- 2. KẾT QUẢ của lần chạy mới nhất, ở ngưỡng đã chọn (con số để ghi CV là dòng 'test';
+--    dòng 'valid' = 2 tháng cuối TRAIN, nơi chọn tỷ lệ cảnh báo)
 SELECT split, n AS giao_dich, alerts AS canh_bao,
        round(100 * alert_rate, 2) AS ty_le_canh_bao_pct,
        round(precision, 3) AS precision, round(recall, 3) AS recall,
@@ -28,16 +29,17 @@ WHERE split = 'test'
 ORDER BY alert_rate;
 
 -- 4. Đặc trưng nào mạnh nhất? (IV > 0.3 mạnh · 0.1-0.3 trung bình · < 0.02 vô dụng)
-SELECT feature AS dac_trung, max(iv) AS iv, count(*) AS so_o
+--    trong_so = hệ số hồi quy logistic trên WoE; 0 = bị bỏ vì trùng thông tin với đặc trưng khác
+SELECT feature AS dac_trung, max(iv) AS iv, max(weight) AS trong_so, count(*) AS so_o
 FROM iceberg.gold.scorecard
 GROUP BY feature ORDER BY iv DESC;
 
--- 5. 15 "ô" đáng ngờ nhất: rơi vào ô này thì điểm rủi ro tăng mạnh nhất
+-- 5. 15 "ô" đáng ngờ nhất: rơi vào ô này thì điểm rủi ro tăng mạnh nhất (points = trọng số × WoE)
 SELECT feature AS dac_trung, bin AS o, n_total AS giao_dich, n_fraud AS gian_lan,
-       round(100 * fraud_rate, 2) AS ty_le_gian_lan_pct, woe
+       round(100 * fraud_rate, 2) AS ty_le_gian_lan_pct, woe, points
 FROM iceberg.gold.scorecard
 WHERE n_total >= 100
-ORDER BY woe DESC
+ORDER BY points DESC
 LIMIT 15;
 
 -- 6. Hàng đợi cảnh báo trên dữ liệu TEST: 10 giao dịch điểm cao nhất, kèm lý do

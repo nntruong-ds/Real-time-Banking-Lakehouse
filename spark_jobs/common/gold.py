@@ -18,14 +18,20 @@ Tầng Gold — đặc trưng theo thẻ và chấm điểm gian lận bằng sc
                                               / % giao dịch bình thường rơi vào ô )
      WoE > 0: ô này hay gặp ở gian lận hơn ở giao dịch thường (càng lớn càng đáng ngờ).
      WoE < 0: ô này "an toàn".
-   - Điểm của một giao dịch = tổng WoE của các ô nó rơi vào. Điểm >= ngưỡng -> cảnh báo.
-   - Lý do cảnh báo = 3 ô có WoE dương lớn nhất (giải thích được cho người duyệt).
+   - Trọng số mỗi đặc trưng = hệ số hồi quy logistic trên các cột WoE (học trên TRAIN). Cộng WoE
+     thô (trọng số 1) đếm ĐÔI các đặc trưng tương quan (txn_count_1h / 24h / gap_since_prev...);
+     hồi quy chia lại phần đóng góp. Đặc trưng ra trọng số âm bị bỏ và học lại
+     (fit_feature_weights).
+   - Điểm = Σ trọng số × WoE của các ô giao dịch rơi vào ("points" trong gold.scorecard).
+     Điểm >= ngưỡng -> cảnh báo.
+   - Lý do cảnh báo = 3 ô có points dương lớn nhất (giải thích được cho người duyệt).
    - IV (Information Value) của mỗi đặc trưng cho biết đặc trưng đó mạnh tới đâu:
      < 0.02 vô dụng, 0.1-0.3 trung bình, > 0.3 mạnh.
 
 3) ĐÁNH GIÁ — học trên TRAIN (fraudTrain, tới 21/06/2020), đo trên TEST (fraudTest, 6 tháng
-   cuối 2020) mà scorecard chưa từng thấy. Ngưỡng chọn trên TRAIN (F1 cao nhất), giữ nguyên
-   khi đo TEST -> con số trên TEST là con số trung thực.
+   cuối 2020) mà scorecard chưa từng thấy. Tỷ lệ cảnh báo (ngưỡng) chọn trên VALIDATION = 2 tháng
+   cuối TRAIN, với một scorecard học trên phần TRAIN trước đó (không chọn trên chính dữ liệu vừa
+   học); giữ nguyên khi đo TEST -> con số trên TEST là con số trung thực.
 
 Mọi hàm ở đây là phép biến đổi DataFrame thuần (không đọc/ghi bảng) để test được
 không cần Iceberg: tests/test_gold.py.
@@ -175,9 +181,10 @@ def train_scorecard(binned_train: DataFrame) -> DataFrame:
             .orderBy("feature", F.desc("woe")))
 
 
-def apply_scorecard(binned: DataFrame, scorecard_rows: list) -> DataFrame:
-    """Gắn score (tổng WoE) và reasons (tối đa 3 ô đáng ngờ nhất) cho mọi giao dịch.
+def apply_scorecard(binned: DataFrame, scorecard_rows: list, weights: dict = None) -> DataFrame:
+    """Gắn score và reasons (tối đa 3 ô đáng ngờ nhất) cho mọi giao dịch.
 
+    score = Σ trọng_số(đặc trưng) × WoE(ô). weights=None -> mọi trọng số = 1 (tổng WoE).
     Scorecard nhỏ (vài trăm dòng) -> đưa vào biểu thức map, không cần join hay shuffle.
     Ô chưa từng gặp khi học -> WoE = 0 (không cộng, không trừ).
     """
@@ -195,7 +202,8 @@ def apply_scorecard(binned: DataFrame, scorecard_rows: list) -> DataFrame:
             woe = F.coalesce(F.try_element_at(lookup, bin_col), F.lit(0.0))
         else:
             woe = F.lit(0.0)
-        parts.append(F.struct(woe.alias("woe"),
+        weight = 1.0 if weights is None else float(weights.get(name, 0.0))
+        parts.append(F.struct((woe * F.lit(weight)).alias("woe"),
                               F.concat(F.lit(name + "="), bin_col).alias("reason")))
     contrib = F.array(*parts)
     top3 = F.slice(F.sort_array(contrib, asc=False), 1, 3)
@@ -204,6 +212,99 @@ def apply_scorecard(binned: DataFrame, scorecard_rows: list) -> DataFrame:
                                                      lambda acc, x: acc + x["woe"]), 4))
             .withColumn("reasons", F.transform(F.filter(top3, lambda x: x["woe"] > 0),
                                                lambda x: x["reason"])))
+
+
+def woe_columns(binned: DataFrame, scorecard_rows: list) -> DataFrame:
+    """Thêm cột woe_<đặc trưng> = WoE của ô mà giao dịch rơi vào (ô chưa gặp khi học -> 0)."""
+    by_feature = {}
+    for r in scorecard_rows:
+        by_feature.setdefault(r["feature"], {})[r["bin"]] = float(r["woe"])
+    for name in FEATURE_NAMES:
+        table = by_feature.get(name, {})
+        if table:
+            lookup = F.create_map(*[x for b in sorted(table) for x in (F.lit(b), F.lit(table[b]))])
+            woe = F.coalesce(F.try_element_at(lookup, F.col(f"bin_{name}")), F.lit(0.0))
+        else:
+            woe = F.lit(0.0)
+        binned = binned.withColumn(f"woe_{name}", woe)
+    return binned
+
+
+def _solve(a: list, b: list) -> list:
+    """Giải a·x = b (Gauss, chọn phần tử trục). a: ma trận vuông nhỏ dạng list."""
+    n = len(b)
+    m = [row[:] + [b[i]] for i, row in enumerate(a)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(m[r][c]))
+        m[c], m[p] = m[p], m[c]
+        for r in range(n):
+            if r != c and m[c][c]:
+                f = m[r][c] / m[c][c]
+                m[r] = [x - f * y for x, y in zip(m[r], m[c])]
+    return [m[i][n] / m[i][i] for i in range(n)]
+
+
+def fit_logistic(df: DataFrame, cols: list, label: str = "is_fraud", l2: float = 1.0,
+                 max_iter: int = 30, tol: float = 1e-6) -> tuple:
+    """Hồi quy logistic bằng Newton (IRLS); mỗi vòng = MỘT lần quét Spark để lấy gradient và
+    Hessian (đủ nhỏ để giải bằng Python thuần, không cần numpy / Spark ML).
+
+    l2: phạt ridge trên hệ số (không phạt hệ số chặn) để ổn định khi đặc trưng tương quan.
+    Trả về (hệ số chặn, {cột: hệ số}).
+    """
+    xs = [F.lit(1.0)] + [F.col(c) for c in cols]
+    w = [0.0] * len(xs)
+    y = F.col(label).cast("double")
+    for _ in range(max_iter):
+        eta = sum((x * F.lit(wi) for x, wi in zip(xs, w)), F.lit(0.0))
+        p = F.lit(1.0) / (F.lit(1.0) + F.exp(-eta))
+        aggs = [F.sum(x * (y - p)) for x in xs]
+        aggs += [F.sum(xs[i] * xs[j] * p * (F.lit(1.0) - p))
+                 for i in range(len(xs)) for j in range(i, len(xs))]
+        row = df.agg(*aggs).first()
+        k = len(xs)
+        grad = [float(row[i]) - (l2 * w[i] if i else 0.0) for i in range(k)]
+        hess = [[0.0] * k for _ in range(k)]
+        it = iter(row[k:])
+        for i in range(k):
+            for j in range(i, k):
+                hess[i][j] = hess[j][i] = float(next(it))
+        for i in range(1, k):
+            hess[i][i] += l2
+        step = _solve(hess, grad)
+        w = [wi + s for wi, s in zip(w, step)]
+        if max(abs(s) for s in step) < tol:
+            break
+    return w[0], dict(zip(cols, w[1:]))
+
+
+def fit_feature_weights(binned_woe: DataFrame, label: str = "is_fraud") -> dict:
+    """Trọng số mỗi đặc trưng cho scorecard: hồi quy logistic trên các cột woe_*.
+
+    WoE đã mang chiều "càng lớn càng gian lận", nên trọng số âm nghĩa là đặc trưng đó đang
+    bị đặc trưng khác "giải thích hộ" (tương quan) — scorecard ngân hàng bỏ đặc trưng sai dấu
+    như vậy rồi học lại, để điểm luôn đọc được: ô rủi ro hơn không bao giờ làm điểm giảm.
+    Trả về {đặc trưng: trọng số >= 0}.
+    """
+    active = list(FEATURE_NAMES)
+    while True:
+        _, coef = fit_logistic(binned_woe, [f"woe_{n}" for n in active], label)
+        weights = {n: coef[f"woe_{n}"] for n in active}
+        negative = [n for n in active if weights[n] < 0]
+        if not negative:
+            return {n: round(weights.get(n, 0.0), 4) for n in FEATURE_NAMES}
+        active.remove(min(negative, key=lambda n: weights[n]))
+
+
+def scorecard_with_weights(scorecard_rows: list, weights: dict) -> list:
+    """Dòng scorecard + trọng số đặc trưng + points = trọng số × WoE (đúng phần cộng vào điểm)."""
+    out = []
+    for r in scorecard_rows:
+        d = r.asDict() if hasattr(r, "asDict") else dict(r)
+        d["weight"] = float(weights.get(d["feature"], 0.0))
+        d["points"] = round(d["weight"] * float(d["woe"]), 4)
+        out.append(d)
+    return out
 
 
 def information_values(scorecard_rows: list) -> list:
@@ -252,12 +353,14 @@ def evaluate(scored: DataFrame, thresholds: list) -> list:
     return sorted(out, key=lambda m: (m["split"], m["target_alert_rate"]))
 
 
-def choose_threshold(metrics: list) -> dict:
-    """Ngưỡng có F1 cao nhất trên TRAIN (không bao giờ chọn bằng TEST)."""
-    train = [m for m in metrics if m["split"] == "train"]
-    if not train:
-        raise ValueError("Khong co du lieu train de chon nguong")
-    return max(train, key=lambda m: (m["f1"], -m["target_alert_rate"]))
+def choose_threshold(metrics: list, split: str = "train") -> dict:
+    """Ngưỡng có F1 cao nhất trên `split` (train hoặc valid; không bao giờ chọn bằng TEST)."""
+    if split == "test":
+        raise ValueError("Khong duoc chon nguong bang TEST")
+    rows = [m for m in metrics if m["split"] == split]
+    if not rows:
+        raise ValueError(f"Khong co du lieu {split} de chon nguong")
+    return max(rows, key=lambda m: (m["f1"], -m["target_alert_rate"]))
 
 
 def roc_auc(scored: DataFrame) -> dict:

@@ -12,9 +12,11 @@ with **dbt** marts and cross-layer reconciliation tests, **Airflow 3** orchestra
   with reasons); a test proves both paths produce identical rows. Backfill is idempotent (`MERGE`).
 - **PII protection** between Bronze and Silver: card numbers become HMAC-SHA256 tokens, birth date
   becomes age, home coordinates become a distance.
-- **Explainable fraud scoring:** per-card point-in-time features and a WoE scorecard learnt on the
-  training period only, then evaluated out-of-time on the last 6 months of 2020
-  (precision 0.71 · recall 0.71 · average precision 0.79). Every alert carries human-readable reasons; a quality gate keeps a
+- **Explainable fraud scoring:** per-card point-in-time features and a WoE scorecard whose feature
+  weights come from a logistic regression on the WoE columns (fitted with IRLS on Spark aggregates,
+  wrong-sign features dropped). The alert threshold is chosen on a validation window carved from
+  the training period; evaluated out-of-time on the last 6 months of 2020
+  (precision 0.80 · recall 0.76 · average precision 0.84). Every alert carries human-readable reasons; a quality gate keeps a
   worse model from being published.
 - **Ops:** Iceberg compaction with before/after measurements, streaming latency p50/p95 measured
   end-to-end, every image version pinned, every container memory-limited, one-command health check.
@@ -36,7 +38,7 @@ Lakehouse xử lý giao dịch thẻ ngân hàng — vừa **batch** (nạp lị
 
 > **Trạng thái: đã xong Giai đoạn 5 — Dashboard Superset dạng code.** Dữ liệu là dataset giao dịch thẻ công khai **Sparkov** (Kaggle, ~1,85 triệu giao dịch, có nhãn gian lận).
 > Lịch sử 2019 → 06/2020 nạp bằng job batch; nửa cuối 2020 được phát lại qua Kafka như hệ thống thanh toán đang chạy.
-> Tầng Gold tính đặc trưng theo thẻ, chấm điểm bằng **scorecard WoE** học trên lịch sử; trên 6 tháng cuối 2020 mà scorecard chưa từng thấy đạt **precision 0,71 · recall 0,71** (Average Precision 0,79).
+> Tầng Gold tính đặc trưng theo thẻ, chấm điểm bằng **scorecard WoE** học trên lịch sử; trên 6 tháng cuối 2020 mà scorecard chưa từng thấy đạt **precision 0,80 · recall 0,76** (Average Precision 0,84) — tăng dần qua các bản: Giai đoạn 3 đạt precision 0,62 · recall 0,62, Giai đoạn 5.1 đạt 0,71 · 0,71 (xem [Nhật ký cải tiến](#nhật-ký-cải-tiến)).
 > **dbt** dựng bảng báo cáo và chạy test đối soát giữa các tầng; **Airflow** lên lịch mọi job; job **bảo trì Iceberg** gộp file nhỏ và đo hiệu quả trước/sau.
 > **Superset** hiển thị dashboard (tiền gian lận chặn được, precision/recall/AUC, độ trễ streaming p50/p95, hàng đợi cảnh báo), dashboard lưu dạng YAML trong repo.
 
@@ -138,6 +140,8 @@ Dữ liệu thật không có lỗi hay bản trùng, nên producer **cài thêm
 - **Watermark bỏ trùng 2 giờ (theo thời gian giao dịch)**: producer tua nhanh 3600 lần, các partition Kafka có thể lệch nhau vài phút thời gian giao dịch; watermark ngắn sẽ làm rơi bản ghi đến trễ.
 - **Partition theo tháng, không theo ngày**: dataset chỉ ~3 nghìn giao dịch/ngày; chia theo ngày sinh hàng nghìn file nhỏ và bắt mỗi mẻ stream mở hàng chục file cùng lúc. Bảng cũ được đổi tại chỗ bằng partition evolution của Iceberg.
 - **Tắt `spark.sql.constraintPropagation`**: bộ lọc `error_reason IS NULL` (CASE WHEN của 10 luật) trên 29 cột làm bộ tối ưu Spark sinh ràng buộc theo cấp số nhân → tràn heap ngay lúc lập kế hoạch. `tests/test_streaming_plan.py` giữ lỗi này không quay lại.
+- **Trọng số scorecard = hồi quy logistic trên các cột WoE**: cộng WoE thô (trọng số 1) đếm đôi các đặc trưng tương quan (`txn_count_1h`, `txn_count_24h`, `gap_since_prev`, `amount_vs_30d` cùng đo "tiêu dồn dập"). Hồi quy chia lại phần đóng góp; đặc trưng ra trọng số âm bị bỏ rồi học lại, để ô rủi ro hơn không bao giờ làm điểm giảm. Viết bằng IRLS (Newton) trên phép tổng hợp của Spark — mỗi vòng một lần quét, giải hệ 10×10 bằng Python thuần — vì image Spark không có numpy (Spark ML Python cần numpy). Trên TEST: precision 0,71 → 0,80, recall 0,71 → 0,76, AP 0,79 → 0,84; lựa chọn này được quyết định trước trên tập validation tách từ TRAIN (AP 0,84 → 0,89).
+- **Ngưỡng chọn trên VALIDATION, không trên dữ liệu vừa học**: scorecard học trên TRAIN trước 21/04/2020, chọn tỷ lệ cảnh báo có F1 cao nhất trên 21/04 → 21/06/2020 (`VALID_START`); rồi học lại trên toàn bộ TRAIN và đặt ngưỡng ở đúng tỷ lệ đó. Kết quả validation ghi vào `model_metrics` (dòng `split = 'valid'`).
 - **Chấm điểm bằng scorecard WoE, không dùng mô hình hộp đen**: cách ngân hàng vẫn dùng cho chấm điểm rủi ro — mỗi cảnh báo có lý do đọc được (`hour=23`, `category_amount=shopping_net|800-1000`), bảng điểm nằm ngay trong lakehouse để kiểm toán.
 - **Đánh giá trung thực**: học WoE và chọn ngưỡng chỉ trên TRAIN (fraudTrain); precision/recall báo cáo trên TEST (fraudTest). Đặc trưng theo thẻ chỉ dùng giao dịch **trước** giao dịch đang xét (`tests/test_gold.py` kiểm tra).
 - **Airflow chỉ điều phối, không chạy việc nặng**: mỗi task là một container Spark/dbt riêng (`DockerOperator`, dùng đúng image của compose), xong thì tự xóa. Airflow 3 chạy dạng `standalone` trong một container để vừa máy 16 GB; môi trường production sẽ tách api-server, scheduler, dag-processor và chạy task trên Kubernetes.
@@ -218,7 +222,7 @@ docker compose ps -a
 docker compose --profile jobs run --rm spark-tools
 ```
 
-**Kết quả đúng:** dòng cuối `32 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
+**Kết quả đúng:** dòng cuối `37 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
 
 | File test | Kiểm tra gì |
 | --- | --- |
@@ -227,7 +231,7 @@ docker compose --profile jobs run --rm spark-tools
 | `test_pipeline.py` | Cả luồng streaming: mọi lỗi cài sẵn vào DLQ, Silver đủ giao dịch thật và hết bản trùng, không còn cột PII |
 | `test_backfill.py` | Đọc CSV (batch) cho kết quả **giống hệt** đường Kafka (stream); lọc theo tháng đúng |
 | `test_schema.py` | Cột ghi ra khớp đúng thứ tự và kiểu với `CREATE TABLE`, cho cả batch lẫn stream |
-| `test_gold.py` | Đặc trưng chỉ nhìn quá khứ, công thức WoE, precision/recall/AUC/Average Precision/precision@k, cổng chất lượng |
+| `test_gold.py` | Đặc trưng chỉ nhìn quá khứ, công thức WoE, hồi quy logistic khớp nghiệm chính xác, bỏ đặc trưng sai dấu, precision/recall/AUC/Average Precision/precision@k, cổng chất lượng |
 | `test_streaming_progress.py` | Log tiến độ streaming in đủ độ trễ mẻ, Kafka còn dồn, bản ghi bị watermark loại |
 
 Test dùng dữ liệu mẫu tự sinh đúng định dạng Sparkov (`tests/sample_data.py`), không cần tải dataset.
@@ -336,7 +340,7 @@ Job chạy vài phút, in ra:
 
 1. Số giao dịch TRAIN / TEST và số vụ gian lận trong mỗi phần.
 2. Sức mạnh (IV) của từng đặc trưng — đặc trưng nào thực sự giúp phát hiện gian lận.
-3. Ngưỡng điểm chọn trên TRAIN, và **bảng đánh đổi precision ↔ recall trên TEST**.
+3. Trọng số từng đặc trưng (hồi quy logistic trên WoE; 0 = bị bỏ vì trùng thông tin), tỷ lệ cảnh báo chọn trên VALIDATION, và **bảng đánh đổi precision ↔ recall trên TEST**.
 4. Kết quả cuối trên TEST: precision, recall, F1, ROC-AUC, **Average Precision** (diện tích dưới đường precision-recall, hợp với dữ liệu gian lận rất lệch) và **precision@20/ngày** (nếu mỗi ngày người duyệt chỉ xem 20 cảnh báo điểm cao nhất, bao nhiêu % là gian lận thật).
 
 Nếu precision hoặc recall trên TEST dưới mức tối thiểu (`MIN_TEST_PRECISION`, `MIN_TEST_RECALL`, mặc định 0,5), job dừng với dòng `CONG CHAT LUONG ...` và **giữ nguyên** các bảng gold cũ.
@@ -346,7 +350,7 @@ Rồi xem chi tiết bằng [`sql/check_gold.sql`](sql/check_gold.sql): kết qu
 | Bảng | Chứa gì |
 | --- | --- |
 | `gold.transaction_features` | Mọi giao dịch: đặc trưng theo thẻ, điểm, có cảnh báo không, lý do |
-| `gold.scorecard` | Bảng điểm: (đặc trưng, ô) → số giao dịch, tỷ lệ gian lận, WoE, IV |
+| `gold.scorecard` | Bảng điểm: (đặc trưng, ô) → số giao dịch, tỷ lệ gian lận, WoE, IV, trọng số, points (= trọng số × WoE, đúng phần cộng vào điểm) |
 | `gold.fraud_alerts` | Các giao dịch bị cảnh báo — hàng đợi cho người duyệt |
 | `gold.model_metrics` | Precision/recall/F1/ROC-AUC/Average Precision/precision@k mỗi lần chạy, kể cả lần bị cổng chất lượng chặn (giữ lịch sử để so sánh) |
 
@@ -504,7 +508,7 @@ Real-time-Banking-Lakehouse/
 │       ├── tables.py               # DDL các bảng, bỏ trùng, biến đổi sang Silver
 │       ├── gold.py                 # Đặc trưng theo thẻ, WoE, chấm điểm, precision/recall/AUC/AP
 │       └── streaming.py            # Đọc Kafka, in tiến độ (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ)
-├── tests/                          # 33 unit test (1 cần Airflow) + dữ liệu mẫu tự sinh
+├── tests/                          # 41 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + dữ liệu mẫu tự sinh
 ├── sql/                            # check_bronze / check_silver / check_gold / check_marts cho Trino
 └── scripts/
     ├── kiem_tra.sh                 # Kiểm tra sức khỏe toàn hệ thống bằng 1 lệnh
@@ -537,7 +541,86 @@ Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dư
 - [x] **Giai đoạn 5** — Superset dashboard dạng code; độ trễ streaming p50/p95 đo thật
 - [x] **Giai đoạn 5.1** — Sửa sau review: thêm đặc trưng `spend_24h` (tổng tiền thẻ tiêu trong 24 giờ trước) — TEST precision 0,62 → 0,71, recall 0,62 → 0,71, AP 0,66 → 0,79 (lựa chọn kiểm lại trên tập validation tách từ TRAIN); cổng chỉ mở cho 127.0.0.1, mật khẩu vào `.env`, cổng chất lượng ngay trong job gold, Average Precision + precision@k, log streaming (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ), README cho người clone từ GitHub
 - [x] **Giai đoạn 5.2** — DAG bảo trì tự dừng stream an toàn (đợi mẻ dở xong rồi mới compaction), Nessie GC hằng tuần, một pool Spark cho mọi DAG
-- [ ] **Giai đoạn 5.3** — Scorecard dùng hồi quy logistic trên WoE và chọn ngưỡng trên tập validation, phiên bản hóa scorecard, `make demo` không cần Kaggle
+- [x] **Giai đoạn 5.3** — Trọng số scorecard bằng hồi quy logistic trên WoE, ngưỡng chọn trên tập validation: TEST precision 0,71 → 0,80, recall 0,71 → 0,76, AP 0,79 → 0,84
+- [ ] **Giai đoạn 5.4** — Phiên bản hóa scorecard (tag Nessie mỗi lần chạy), dbt `on_table_exists: replace` + freshness + contract, `make demo` không cần Kaggle
 - [ ] **Giai đoạn 6** — CD (đẩy image lên GHCR), benchmark trước/sau bảo trì, hoàn thiện README
 
+## Nhật ký cải tiến
+
+Ghi lại từng đợt cải tiến sau Giai đoạn 5: thay đổi gì, vì sao, và kết quả đo trước/sau. Các con số mô hình đều đo trên **TEST** (6 tháng cuối 2020, 555.719 giao dịch, 2.145 vụ gian lận) mà mô hình chưa từng thấy; mọi lựa chọn được quyết định trước trên tập validation tách từ TRAIN.
+
+### Giai đoạn 5.1 — Bảo mật, cổng chất lượng, đặc trưng `spend_24h`
+
+| Thay đổi | Trước | Sau |
+| --- | --- | --- |
+| Cổng của các service | Mở trên mọi địa chỉ mạng (`0.0.0.0`): máy khác cùng LAN/wifi vào được Airflow (giữ `docker.sock` = quyền root) | Chỉ mở cho `127.0.0.1` |
+| Mật khẩu kho S3, Postgres của Airflow | Viết cứng trong `docker-compose.yml` và `iceberg.properties` | Đọc từ `.env` (`S3_ACCESS_KEY`, `S3_SECRET_KEY`, `AIRFLOW_DB_PASSWORD`); để trống = mặc định cũ |
+| Đặc trưng | 8 đặc trưng; `amount_sum_24h` tính nhưng không dùng | Thêm `spend_24h` (tổng tiền thẻ tiêu trong 24 giờ trước) |
+| Precision / recall / AP trên TEST | 0,62 / 0,62 / 0,66 | 0,71 / 0,71 / 0,79 |
+| Thước đo | Precision, recall, F1, ROC-AUC | Thêm Average Precision và precision@20/ngày |
+| Mô hình tệ đi | Vẫn ghi đè bảng gold, dbt báo đỏ sau đó | Job gold dừng **trước** khi ghi đè; lần chạy ghi vào `model_metrics` với `published = false`; dashboard giữ lần đạt gần nhất |
+| Log streaming | Chỉ số bản ghi đọc được | Thêm thời gian xử lý mẻ, số tin Kafka còn dồn, số bản ghi bị watermark loại |
+| Khác | CI cài pyspark 3.5.6; `producer.py` không dùng; tên file chart mất chữ "Đ" | CI cài 3.5.9 như image; xóa `producer.py`; `xuat_dashboard.sh` giữ chữ "Đ" |
+
+### Giai đoạn 5.2 — Bảo trì an toàn, pool Spark, Nessie GC
+
+| Thay đổi | Trước | Sau |
+| --- | --- | --- |
+| DAG `lakehouse_maintenance` | Chỉ chạy `compact_tables`, **không dừng stream** dù job bảo trì yêu cầu | `pause_streams` → `compact_tables` → `resume_streams` → `nessie_gc` |
+| Mẻ streaming bị dừng giữa chừng | Không kiểm tra: compaction chen vào có thể làm mẻ chạy lại bị ghi trùng | Kiểm tra checkpoint 4 query; mẻ dở thì bật lại stream cho làm xong rồi mới compaction |
+| Nhiều job Spark cùng lúc | Daily, backfill, bảo trì có thể chạy trùng giờ → tràn RAM máy 16 GB | Một pool `lakehouse_spark` 1 slot cho mọi task Spark |
+| File cũ trên kho S3 | README ghi "Nessie GC lo" nhưng không có GC nào chạy → ổ đĩa đầy dần | Service `nessie-gc` hằng tuần, giữ lịch sử 7 ngày (`NESSIE_GC_CUTOFF`); thử thật: xóa 25 file thừa, bảng vẫn đọc đủ |
+
+### Giai đoạn 5.3 — Trọng số scorecard bằng hồi quy logistic, ngưỡng chọn trên validation
+
+| Thay đổi | Trước | Sau |
+| --- | --- | --- |
+| Điểm | Tổng WoE, mọi đặc trưng trọng số 1 → đặc trưng tương quan bị đếm đôi | Σ trọng số × WoE, trọng số = hồi quy logistic trên các cột WoE; đặc trưng sai dấu bị bỏ (`txn_count_1h`, `amount_vs_30d`) |
+| Chọn ngưỡng | Trên chính TRAIN vừa học (lạc quan) | Trên validation 21/04 → 21/06/2020 với mô hình học trên phần TRAIN trước đó |
+| Chọn mô hình trên validation (AP) | 0,835 | 0,890 |
+| Precision / recall / AP trên TEST | 0,71 / 0,71 / 0,79 | **0,80 / 0,76 / 0,84** |
+| Bảng `gold.scorecard` | WoE, IV | Thêm `weight`, `points`; đổi cột thì job tự thay bảng trong một commit |
+| Thời gian job gold | ~1 phút | ~2,7 phút (học 2 lần: cho validation và cho mô hình cuối) |
+
 > Mật khẩu mặc định `admin / password` chỉ dùng cho môi trường học tập trên máy cá nhân, và mọi cổng chỉ mở cho `127.0.0.1`. Đổi trong `.env` (xem `.env.example`).
+
+---
+
+## Phụ lục — Hướng dẫn cũ (giữ lại để tham khảo)
+
+Các mục dưới đây là hướng dẫn của bản phát hành dạng file zip, trước khi dự án lên GitHub. Cách cài hiện tại là `git clone` (Bước 1); bản cũ đang chạy thì `git pull`.
+
+### Nâng cấp từ Giai đoạn 1 (bạn đang có bản cũ chạy được)
+
+Schema bảng đổi hoàn toàn, nên xóa dữ liệu cũ và chạy lại:
+
+```bash
+cd ~/realtime-banking-lakehouse4
+unzip -o ~/Downloads/realtime-banking-lakehouse.zip -d .        # đè code mới, GIỮ file .env
+cd realtime-banking-lakehouse
+ls datasets/sparkov                                               # phải thấy fraudTrain.csv, fraudTest.csv
+docker compose --profile realtime --profile jobs down -v --remove-orphans
+docker compose --profile realtime --profile jobs build producer  # chỉ producer cần build lại
+docker compose up -d
+```
+
+Sau đó làm tiếp từ **Bước 3**.
+
+### Bước 1 bản cũ — lấy code từ file zip
+
+```bash
+mkdir -p ~/realtime-banking-lakehouse4 && cd ~/realtime-banking-lakehouse4
+unzip -o ~/Downloads/realtime-banking-lakehouse.zip -d .
+cd realtime-banking-lakehouse
+```
+
+### Bước 11 — Đẩy lên GitHub
+
+```bash
+git add .
+git status            # KHÔNG được thấy .env hay datasets/
+git commit -m "Giai doan 5: dashboard Superset dang code, do do tre p50/p95"
+git push
+```
+
+Mỗi lần push, GitHub Actions tự chạy lint, unit test và kiểm tra `docker-compose.yml` (tab **Actions**).
