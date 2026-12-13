@@ -15,6 +15,7 @@ Spark job Gold — đặc trưng theo thẻ + chấm điểm gian lận (scoreca
     lakehouse.gold.scorecard              bảng điểm: (đặc trưng, ô) -> WoE, IV, trọng số, points
     lakehouse.gold.fraud_alerts           giao dịch bị cảnh báo (hàng đợi cho người duyệt)
     lakehouse.gold.model_metrics          kết quả đánh giá, MỖI lần chạy thêm dòng mới
+    tag Nessie gold-<thời gian>-<run_id>  ảnh chụp lakehouse lúc xuất bản (common/versioning.py)
 
 Chạy lại bao nhiêu lần cũng được: dữ liệu 3 bảng đầu được thay nguyên khối trong một commit
 (atomic), bảng model_metrics giữ lịch sử để so sánh các lần chạy — kể cả lần bị cổng chất lượng
@@ -40,6 +41,7 @@ from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURES, add_bins, apply_sc
                          roc_auc, scorecard_with_weights, thresholds_for_rates,
                          train_scorecard, with_split, woe_columns)
 from common.tables import SILVER_TABLE
+from common.versioning import create_tag, prune_tags, tag_name
 
 GOLD_NS = "lakehouse.gold"
 FEATURES_TABLE = f"{GOLD_NS}.transaction_features"
@@ -47,7 +49,7 @@ SCORECARD_TABLE = f"{GOLD_NS}.scorecard"
 ALERTS_TABLE = f"{GOLD_NS}.fraud_alerts"
 METRICS_TABLE = f"{GOLD_NS}.model_metrics"
 SCORECARD_COLS = ["feature", "bin", "n_total", "n_fraud", "fraud_rate", "woe", "iv",
-                  "weight", "points"]
+                  "weight", "points", "run_id"]
 
 # Ranh giới giữa fraudTrain.csv (kết thúc 21/06/2020 12:13) và fraudTest.csv (bắt đầu 12:14)
 SPLIT_TIME = os.getenv("SPLIT_TIME", "2020-06-21 12:14:00")
@@ -58,6 +60,9 @@ MIN_TEST_PRECISION = float(os.getenv("MIN_TEST_PRECISION", "0.5"))
 MIN_TEST_RECALL = float(os.getenv("MIN_TEST_RECALL", "0.5"))
 # Số cảnh báo người duyệt xem được mỗi ngày (cho precision@k)
 REVIEW_PER_DAY = int(os.getenv("REVIEW_PER_DAY", "20"))
+# Tag Nessie cho mỗi lần xuất bản; giữ GOLD_TAG_KEEP tag gần nhất (0 = không gắn tag)
+NESSIE_API = os.getenv("NESSIE_API", "http://nessie:19120/api/v2")
+GOLD_TAG_KEEP = int(os.getenv("GOLD_TAG_KEEP", "10"))
 
 METRICS_SCHEMA = T.StructType([
     T.StructField("run_id", T.StringType()),
@@ -80,6 +85,7 @@ METRICS_SCHEMA = T.StructType([
     T.StructField("precision_at_k", T.DoubleType()),
     T.StructField("k_per_day", T.IntegerType()),
     T.StructField("published", T.BooleanType()),
+    T.StructField("nessie_tag", T.StringType()),
 ])
 
 CREATE_METRICS = f"""
@@ -88,12 +94,14 @@ CREATE TABLE IF NOT EXISTS {METRICS_TABLE} (
     threshold DOUBLE, n BIGINT, alerts BIGINT, alert_rate DOUBLE,
     tp BIGINT, fp BIGINT, fn BIGINT, precision DOUBLE, recall DOUBLE, f1 DOUBLE,
     roc_auc DOUBLE, is_chosen BOOLEAN,
-    average_precision DOUBLE, precision_at_k DOUBLE, k_per_day INT, published BOOLEAN
+    average_precision DOUBLE, precision_at_k DOUBLE, k_per_day INT, published BOOLEAN,
+    nessie_tag STRING
 ) USING iceberg
 """
 # Cột thêm sau khi bảng đã có (bảng tạo từ phiên bản trước): tự ALTER TABLE, không mất lịch sử
 METRICS_ADDED_COLS = [("average_precision", "DOUBLE"), ("precision_at_k", "DOUBLE"),
-                      ("k_per_day", "INT"), ("published", "BOOLEAN")]
+                      ("k_per_day", "INT"), ("published", "BOOLEAN"),
+                      ("nessie_tag", "STRING")]
 
 
 def log(msg: str) -> None:
@@ -144,6 +152,23 @@ def quality_gate(test_chosen) -> list:
     if test_chosen["recall"] < MIN_TEST_RECALL:
         fails.append(f"recall {test_chosen['recall']:.3f} < {MIN_TEST_RECALL}")
     return fails
+
+
+def publish_tag(run_time: datetime, run_id: str):
+    """Gắn tag Nessie cho lần xuất bản này, xóa tag cũ. Lỗi (Nessie không trả lời...) chỉ
+    cảnh báo: dữ liệu gold đã ghi xong, thiếu tag không phải lý do để job báo lỗi."""
+    if GOLD_TAG_KEEP <= 0:
+        return None
+    name = tag_name(run_time, run_id)
+    try:
+        ref_hash = create_tag(NESSIE_API, name)
+        deleted = prune_tags(NESSIE_API, GOLD_TAG_KEEP)
+    except Exception as e:                              # noqa: BLE001 — chỉ cảnh báo
+        log(f"CANH BAO: khong gan duoc tag Nessie {name}: {e}")
+        return None
+    log(f"Tag Nessie {name} -> commit {ref_hash[:12]}"
+        + (f" (xoa {len(deleted)} tag cu, giu {GOLD_TAG_KEEP})" if deleted else ""))
+    return name
 
 
 def learn(df) -> tuple:
@@ -239,14 +264,15 @@ def main():
     aps.update({k: v for k, v in aps_v.items() if k == "valid"})
     p_at_k.update({k: v for k, v in p_at_k_v.items() if k == "valid"})
 
-    def record_metrics(published: bool) -> None:
+    def record_metrics(published: bool, nessie_tag: str = None) -> None:
         ensure_metrics_table(spark)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         rows = [(run_id, now, m["split"], m["target_alert_rate"], m["threshold"], m["n"],
                  m["alerts"], m["alert_rate"], m["tp"], m["fp"], m["fn"], m["precision"],
                  m["recall"], m["f1"], aucs.get(m["split"]),
                  m["target_alert_rate"] == chosen_rate,
-                 aps.get(m["split"]), p_at_k.get(m["split"]), REVIEW_PER_DAY, published)
+                 aps.get(m["split"]), p_at_k.get(m["split"]), REVIEW_PER_DAY, published,
+                 nessie_tag)
                 for m in metrics + metrics_v]
         spark.createDataFrame(rows, METRICS_SCHEMA).writeTo(METRICS_TABLE).append()
 
@@ -261,18 +287,21 @@ def main():
                          f"{METRICS_TABLE}).")
 
     # 6. Ghi bảng Gold -----------------------------------------------------------
-    final = scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
+    final = (scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
+             .withColumn("run_id", F.lit(run_id)))      # điểm này do lần chạy / scorecard nào
     keep = (["transaction_id", "card_token", "card_last4", "merchant", "category", "amount",
              "age", "distance_km", "event_time", "is_fraud", "ingest_source", "split"]
-            + FEATURE_COLS + ["score", "is_alert", "reasons"])
+            + FEATURE_COLS + ["score", "is_alert", "reasons", "run_id"])
     replace_table(spark, final.select(*keep), FEATURES_TABLE)
     replace_table(spark, final.where("is_alert").select(
         "transaction_id", "card_token", "card_last4", "event_time", "merchant", "category",
-        "amount", "score", "reasons", "is_fraud", "split"), ALERTS_TABLE)
+        "amount", "score", "reasons", "is_fraud", "split", "run_id"), ALERTS_TABLE)
     scorecard_df = (spark.createDataFrame(scorecard_with_weights(scorecard_rows, weights))
+                    .withColumn("run_id", F.lit(run_id))
                     .select(*SCORECARD_COLS))          # dict -> cột bị xếp theo ABC; giữ thứ tự
     replace_table(spark, scorecard_df, SCORECARD_TABLE, partition_by_month=False)
-    record_metrics(published=True)
+    tag = publish_tag(datetime.now(timezone.utc).replace(tzinfo=None), run_id)
+    record_metrics(published=True, nessie_tag=tag)
 
     # 7. Tóm tắt -----------------------------------------------------------------
     log("=" * 64)

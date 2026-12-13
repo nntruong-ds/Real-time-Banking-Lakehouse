@@ -17,5 +17,9 @@ models:
   lakehouse:
     marts:
       +materialized: table
-      # Trino + Nessie: xóa bảng cũ rồi tạo lại (đơn giản, chắc chắn chạy được)
-      +on_table_exists: drop
+      # Trước Giai đoạn 5.4: "drop" (xóa bảng cũ rồi tạo lại) -> trong lúc dbt build, Superset
+      # thấy bảng biến mất, và build lỗi giữa chừng thì mart mất luôn.
+      # Nay: CREATE OR REPLACE TABLE của Iceberg trên Trino — thay bảng trong MỘT commit, bảng cũ
+      # còn nguyên tới lúc bảng mới sẵn sàng. (Không dùng "rename": Nessie không hỗ trợ đổi tên
+      # bảng qua Iceberg REST.)
+      +on_table_exists: replace

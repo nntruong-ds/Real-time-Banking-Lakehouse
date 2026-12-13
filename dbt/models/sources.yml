@@ -8,6 +8,11 @@ sources:
     tables:
       - name: transactions_raw
         description: Bản ghi hợp lệ nguyên trạng từ Kafka và backfill (giữ cả bản trùng, có PII)
+        # Độ tươi: chỉ CẢNH BÁO (không báo lỗi) — producer phát hết fraudTest thì dữ liệu ngừng
+        # chảy là chuyện bình thường.  dbt source freshness
+        loaded_at_field: ingest_time
+        freshness:
+          warn_after: {count: 6, period: hour}
       - name: dlq
         description: Bản ghi vi phạm luật nghiệp vụ, kèm lý do
 
@@ -17,6 +22,9 @@ sources:
     tables:
       - name: transactions
         description: Đã bỏ trùng và che PII
+        loaded_at_field: silver_time
+        freshness:
+          warn_after: {count: 6, period: hour}
         columns:
           - name: transaction_id
             data_tests: [not_null, unique]
@@ -39,3 +47,7 @@ sources:
         description: Giao dịch bị cảnh báo (điểm >= ngưỡng)
       - name: model_metrics
         description: Precision/recall/AUC/Average Precision mỗi lần chạy job gold (published = false là lần bị cổng chất lượng chặn)
+        # Job gold chạy hằng ngày (DAG lakehouse_daily): hơn 26 giờ chưa có lần chạy mới -> cảnh báo
+        loaded_at_field: run_time
+        freshness:
+          warn_after: {count: 26, period: hour}

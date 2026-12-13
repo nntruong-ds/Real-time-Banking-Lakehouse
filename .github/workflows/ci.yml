@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install flake8==7.1.1
-      - run: flake8 --max-line-length 100 spark_jobs data_generator tests airflow/dags
+      - run: flake8 --max-line-length 100 spark_jobs data_generator tests airflow/dags scripts
 
   test:
     name: Unit test (PySpark 3.5 local)
@@ -68,6 +68,17 @@ jobs:
       - run: python -m pytest -q tests/test_dags.py
         env:
           AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+
+  e2e:
+    name: Chạy thử cả pipeline trên dữ liệu tự sinh (make demo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # Build image Spark + dbt, bật kho S3 / Nessie / Trino, backfill -> gold -> bảo trì -> dbt build
+      - run: make demo
+      - if: failure()
+        run: docker compose --profile jobs logs --tail 200
 
   compose:
     name: Kiểm tra cú pháp docker-compose

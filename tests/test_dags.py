@@ -33,6 +33,7 @@ def test_dags_import_and_structure(monkeypatch):
 
     daily = bag.dags["lakehouse_daily"]
     assert daily.get_task("dbt_build").upstream_task_ids == {"gold_scoring"}
+    assert daily.get_task("dbt_freshness").upstream_task_ids == {"dbt_build"}
     gold = daily.get_task("gold_scoring")
     assert gold.network_mode == "lakehouse" and gold.mount_tmp_dir is False
     assert {m["Source"] for m in gold.mounts} == {

@@ -3,14 +3,27 @@ version: 2
 models:
   - name: fct_daily_fraud
     description: Gian lận theo ngày (một dòng = một ngày x train/test)
+    # Hợp đồng cột: Superset đọc bảng này. Đổi tên / kiểu cột trong SQL -> dbt báo lỗi NGAY khi
+    # build, trước khi dashboard vỡ.
+    config:
+      contract: {enforced: true}
     columns:
       - name: event_date
+        data_type: date
         data_tests: [not_null]
       - name: split
+        data_type: varchar
         data_tests:
           - accepted_values:
               arguments:
                 values: ["train", "test"]
+      - {name: transactions, data_type: bigint}
+      - {name: amount_total, data_type: double}
+      - {name: frauds, data_type: bigint}
+      - {name: alerts, data_type: bigint}
+      - {name: true_alerts, data_type: bigint}
+      - {name: fraud_amount, data_type: double}
+      - {name: fraud_amount_caught, data_type: double}
 
   - name: dim_card_risk
     description: Hồ sơ rủi ro theo thẻ (đã che số thẻ)
@@ -48,3 +61,60 @@ models:
 
   - name: kpi_summary
     description: Một dòng các con số chính cho dashboard
+    config:
+      contract: {enforced: true}
+    columns:
+      - {name: model_run_time, data_type: timestamp(6) with time zone}
+      - {name: precision, data_type: double}
+      - {name: recall, data_type: double}
+      - {name: f1, data_type: double}
+      - {name: roc_auc, data_type: double}
+      - {name: average_precision, data_type: double}
+      - {name: alerts, data_type: bigint}
+      - {name: frauds, data_type: bigint}
+      - {name: frauds_caught, data_type: bigint}
+      - {name: fraud_amount, data_type: double}
+      - {name: fraud_amount_caught, data_type: double}
+      - {name: pct_fraud_amount_caught, data_type: double}
+      - {name: latency_p50_sec, data_type: double}
+      - {name: latency_p95_sec, data_type: double}
+
+# Unit test (dbt 1.8+): kiểm LOGIC SQL trên vài dòng tự đặt, không phụ thuộc dữ liệu thật.
+#   dbt test --select "test_type:unit"
+unit_tests:
+  - name: risk_status_compromised_beats_watch
+    description: Thẻ có gian lận thật = compromised (kể cả khi cũng bị cảnh báo); chỉ bị cảnh báo = watch
+    model: dim_card_risk
+    given:
+      - input: source('gold', 'transaction_features')
+        rows:
+          - {card_token: A, card_last4: "1111", amount: 10.0, is_fraud: 1, is_alert: true, score: 9.0, event_time: "2020-07-01 10:00:00"}
+          - {card_token: A, card_last4: "1111", amount: 20.0, is_fraud: 0, is_alert: false, score: 1.0, event_time: "2020-07-02 10:00:00"}
+          - {card_token: B, card_last4: "2222", amount: 30.0, is_fraud: 0, is_alert: true, score: 6.0, event_time: "2020-07-01 11:00:00"}
+          - {card_token: C, card_last4: "3333", amount: 40.0, is_fraud: 0, is_alert: false, score: 0.5, event_time: "2020-07-01 12:00:00"}
+    expect:
+      rows:
+        - {card_token: A, transactions: 2, frauds: 1, alerts: 1, risk_status: compromised}
+        - {card_token: B, transactions: 1, frauds: 0, alerts: 1, risk_status: watch}
+        - {card_token: C, transactions: 1, frauds: 0, alerts: 0, risk_status: normal}
+
+  - name: kpi_reads_latest_published_run
+    description: Lần chạy mới nhất bị cổng chất lượng chặn (published = false) -> dashboard vẫn hiện lần đã xuất bản
+    model: kpi_summary
+    given:
+      - input: source('gold', 'model_metrics')
+        rows:
+          - {run_time: "2026-12-01 02:00:00", split: test, is_chosen: true, precision: 0.8, recall: 0.76, f1: 0.78, roc_auc: 0.99, average_precision: 0.84, alerts: 2000, published: true}
+          - {run_time: "2026-12-02 02:00:00", split: test, is_chosen: true, precision: 0.3, recall: 0.2, f1: 0.24, roc_auc: 0.8, average_precision: 0.2, alerts: 900, published: false}
+          - {run_time: "2026-12-01 02:00:00", split: test, is_chosen: false, precision: 0.5, recall: 0.9, f1: 0.64, roc_auc: 0.99, average_precision: 0.84, alerts: 5000, published: true}
+      - input: ref('fct_daily_fraud')
+        rows:
+          - {split: test, frauds: 10, true_alerts: 8, fraud_amount: 1000.0, fraud_amount_caught: 750.0}
+          - {split: train, frauds: 99, true_alerts: 99, fraud_amount: 9999.0, fraud_amount_caught: 9999.0}
+      - input: ref('int_stream_latency')
+        format: sql
+        rows: |
+          select cast(2.0 as double) as latency_sec union all select cast(4.0 as double)
+    expect:
+      rows:
+        - {precision: 0.8, recall: 0.76, alerts: 2000, frauds: 10, frauds_caught: 8, pct_fraud_amount_caught: 75.0}

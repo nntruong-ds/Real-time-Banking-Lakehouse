@@ -233,8 +233,10 @@ with DAG(
     default_args={"retries": 1, "retry_delay": timedelta(minutes=5)},
     tags=["lakehouse", "gold", "dbt"],
 ):
-    # Một test đối soát thất bại -> dbt_build đỏ -> biết dữ liệu có vấn đề trước khi dùng báo cáo
-    spark_job("gold_scoring", "gold_scoring.py") >> dbt_job("dbt_build", "build")
+    # Một test đối soát thất bại -> dbt_build đỏ -> biết dữ liệu có vấn đề trước khi dùng báo cáo.
+    # dbt_freshness: Bronze/Silver/Gold lâu không có dữ liệu mới -> cảnh báo trong log (không đỏ).
+    (spark_job("gold_scoring", "gold_scoring.py") >> dbt_job("dbt_build", "build")
+     >> dbt_job("dbt_freshness", "source freshness"))
 
 
 with DAG(

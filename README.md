@@ -31,6 +31,10 @@ docker compose --profile realtime --profile jobs build && docker compose up -d
 docker compose --profile jobs run --rm spark-tools      # unit tests
 ```
 
+No Kaggle account? `make demo` generates ~27k synthetic transactions in the Sparkov format (with
+realistic fraud patterns) and runs the whole batch pipeline — backfill → gold → Iceberg maintenance
+→ dbt build — in about 10 minutes; CI runs the same script on every push.
+
 ---
 
 Lakehouse xử lý giao dịch thẻ ngân hàng — vừa **batch** (nạp lịch sử) vừa **streaming** (thời gian thực) — chạy hoàn toàn trên máy local bằng Docker:
@@ -142,6 +146,8 @@ Dữ liệu thật không có lỗi hay bản trùng, nên producer **cài thêm
 - **Tắt `spark.sql.constraintPropagation`**: bộ lọc `error_reason IS NULL` (CASE WHEN của 10 luật) trên 29 cột làm bộ tối ưu Spark sinh ràng buộc theo cấp số nhân → tràn heap ngay lúc lập kế hoạch. `tests/test_streaming_plan.py` giữ lỗi này không quay lại.
 - **Trọng số scorecard = hồi quy logistic trên các cột WoE**: cộng WoE thô (trọng số 1) đếm đôi các đặc trưng tương quan (`txn_count_1h`, `txn_count_24h`, `gap_since_prev`, `amount_vs_30d` cùng đo "tiêu dồn dập"). Hồi quy chia lại phần đóng góp; đặc trưng ra trọng số âm bị bỏ rồi học lại, để ô rủi ro hơn không bao giờ làm điểm giảm. Viết bằng IRLS (Newton) trên phép tổng hợp của Spark — mỗi vòng một lần quét, giải hệ 10×10 bằng Python thuần — vì image Spark không có numpy (Spark ML Python cần numpy). Trên TEST: precision 0,71 → 0,80, recall 0,71 → 0,76, AP 0,79 → 0,84; lựa chọn này được quyết định trước trên tập validation tách từ TRAIN (AP 0,84 → 0,89).
 - **Ngưỡng chọn trên VALIDATION, không trên dữ liệu vừa học**: scorecard học trên TRAIN trước 21/04/2020, chọn tỷ lệ cảnh báo có F1 cao nhất trên 21/04 → 21/06/2020 (`VALID_START`); rồi học lại trên toàn bộ TRAIN và đặt ngưỡng ở đúng tỷ lệ đó. Kết quả validation ghi vào `model_metrics` (dòng `split = 'valid'`).
+- **Mỗi lần xuất bản Gold gắn một tag Nessie** (`gold-<thời gian>-<run_id>`): tag giữ nguyên TOÀN BỘ lakehouse lúc đó (scorecard, trọng số, đặc trưng, cảnh báo, Silver đã học), nên biết một cảnh báo do phiên bản scorecard nào sinh ra (cột `run_id` ở các bảng gold, `nessie_tag` ở `model_metrics`) và đọc lại / huấn luyện lại được đúng như cũ. Tag giữ file khỏi Nessie GC, nên chỉ giữ `GOLD_TAG_KEEP` tag gần nhất (mặc định 10). Gọi REST API v2 của Nessie bằng thư viện chuẩn `urllib`.
+- **dbt thay bảng bằng `CREATE OR REPLACE`** (`on_table_exists: replace`) thay vì xóa rồi tạo lại: dashboard không còn thấy bảng biến mất trong lúc build. Hai bảng Superset đọc (`kpi_summary`, `fct_daily_fraud`) có **contract** (tên + kiểu cột): sửa SQL làm đổi kiểu là dbt báo lỗi trước khi dashboard vỡ. **Unit test** dbt kiểm logic SQL trên dữ liệu tự đặt (mức rủi ro thẻ; KPI luôn đọc lần chạy đã xuất bản).
 - **Chấm điểm bằng scorecard WoE, không dùng mô hình hộp đen**: cách ngân hàng vẫn dùng cho chấm điểm rủi ro — mỗi cảnh báo có lý do đọc được (`hour=23`, `category_amount=shopping_net|800-1000`), bảng điểm nằm ngay trong lakehouse để kiểm toán.
 - **Đánh giá trung thực**: học WoE và chọn ngưỡng chỉ trên TRAIN (fraudTrain); precision/recall báo cáo trên TEST (fraudTest). Đặc trưng theo thẻ chỉ dùng giao dịch **trước** giao dịch đang xét (`tests/test_gold.py` kiểm tra).
 - **Airflow chỉ điều phối, không chạy việc nặng**: mỗi task là một container Spark/dbt riêng (`DockerOperator`, dùng đúng image của compose), xong thì tự xóa. Airflow 3 chạy dạng `standalone` trong một container để vừa máy 16 GB; môi trường production sẽ tách api-server, scheduler, dag-processor và chạy task trên Kubernetes.
@@ -222,7 +228,7 @@ docker compose ps -a
 docker compose --profile jobs run --rm spark-tools
 ```
 
-**Kết quả đúng:** dòng cuối `37 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
+**Kết quả đúng:** dòng cuối `40 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
 
 | File test | Kiểm tra gì |
 | --- | --- |
@@ -235,6 +241,20 @@ docker compose --profile jobs run --rm spark-tools
 | `test_streaming_progress.py` | Log tiến độ streaming in đủ độ trễ mẻ, Kafka còn dồn, bản ghi bị watermark loại |
 
 Test dùng dữ liệu mẫu tự sinh đúng định dạng Sparkov (`tests/sample_data.py`), không cần tải dataset.
+
+---
+
+## Chạy thử nhanh không cần dataset (`make demo`)
+
+Chưa tải được dataset Kaggle (cần tài khoản) mà muốn thấy cả pipeline chạy:
+
+```bash
+make demo
+```
+
+Script [`scripts/demo.sh`](scripts/demo.sh) sinh khoảng 27 nghìn giao dịch đúng định dạng Sparkov vào `datasets/demo/` ([`scripts/tao_du_lieu_demo.py`](scripts/tao_du_lieu_demo.py): gian lận có quy luật như thật — thẻ bị lộ có loạt giao dịch dồn dập ban đêm, tiền lớn, mua online; có cả nhiễu như người thật mua dồn dập, gian lận ban ngày tiền nhỏ), rồi chạy: build image → bật kho S3, Nessie, Trino → backfill 2 file → gold → bảo trì Iceberg → `dbt build`, và in bảng KPI. Lần đầu khoảng 10 phút (build image). Kết quả trên dữ liệu demo: precision khoảng 0,71 · recall 0,71. Demo không chạy Kafka/streaming.
+
+Demo ghi vào lakehouse của dự án, nên **tự dừng nếu máy đã có dữ liệu thật** (dọn trước bằng `bash scripts/reset.sh`, hoặc vẫn chạy bằng `DEMO_FORCE=1 make demo`). CI chạy đúng script này ở job `e2e` mỗi lần push.
 
 ---
 
@@ -349,12 +369,21 @@ Rồi xem chi tiết bằng [`sql/check_gold.sql`](sql/check_gold.sql): kết qu
 
 | Bảng | Chứa gì |
 | --- | --- |
-| `gold.transaction_features` | Mọi giao dịch: đặc trưng theo thẻ, điểm, có cảnh báo không, lý do |
+| `gold.transaction_features` | Mọi giao dịch: đặc trưng theo thẻ, điểm, có cảnh báo không, lý do, `run_id` của lần chạy sinh ra điểm |
 | `gold.scorecard` | Bảng điểm: (đặc trưng, ô) → số giao dịch, tỷ lệ gian lận, WoE, IV, trọng số, points (= trọng số × WoE, đúng phần cộng vào điểm) |
-| `gold.fraud_alerts` | Các giao dịch bị cảnh báo — hàng đợi cho người duyệt |
-| `gold.model_metrics` | Precision/recall/F1/ROC-AUC/Average Precision/precision@k mỗi lần chạy, kể cả lần bị cổng chất lượng chặn (giữ lịch sử để so sánh) |
+| `gold.fraud_alerts` | Các giao dịch bị cảnh báo — hàng đợi cho người duyệt (kèm `run_id`) |
+| `gold.model_metrics` | Precision/recall/F1/ROC-AUC/Average Precision/precision@k mỗi lần chạy, kể cả lần bị cổng chất lượng chặn (giữ lịch sử để so sánh); `nessie_tag` = tag Nessie của lần xuất bản |
 
 Chạy lại bao nhiêu lần cũng được: 3 bảng đầu được thay nguyên khối trong một commit Iceberg, `model_metrics` thêm dòng mới.
+
+Mỗi lần xuất bản, log in dòng `Tag Nessie gold-... -> commit ...`. Đọc lại lakehouse đúng như lúc đó (ví dụ để huấn luyện lại hoặc kiểm toán một cảnh báo cũ) bằng cách trỏ catalog Spark vào tag thay vì `main`:
+
+```bash
+docker compose --profile jobs run --rm spark-tools spark-sql \
+  --conf spark.sql.catalog.lakehouse.uri=http://nessie:19120/iceberg/<tên-tag>/
+```
+
+Danh sách tag: giao diện Nessie http://localhost:19120.
 
 ---
 
@@ -384,7 +413,7 @@ docker compose --profile airflow up -d               # đợi ~1 phút, mở htt
 
 | DAG | Lịch | Làm gì |
 | --- | --- | --- |
-| `lakehouse_daily` | 02:00 UTC hằng ngày | `gold_scoring` → `dbt_build` |
+| `lakehouse_daily` | 02:00 UTC hằng ngày | `gold_scoring` → `dbt_build` → `dbt_freshness` (cảnh báo nếu Bronze/Silver/Gold lâu không có dữ liệu mới) |
 | `lakehouse_backfill` | chạy tay | 18 task, mỗi task nạp một tháng của fraudTrain (chạy lại không trùng) |
 | `lakehouse_maintenance` | 03:00 UTC Chủ nhật | `pause_streams` (dừng stream, đợi mẻ dở xong) → `compact_tables` (gộp file nhỏ, ghi `ops.maintenance_log`) → `resume_streams` (luôn chạy) → `nessie_gc` (xóa file cũ) |
 
@@ -433,6 +462,10 @@ Dashboard nằm trong `superset/` dạng YAML. Sửa trên giao diện xong: `ba
 | Tính lại tầng Gold và điểm gian lận | `docker compose --profile jobs run --rm gold` |
 | Dựng lại bảng báo cáo + chạy test đối soát | `docker compose --profile jobs run --rm dbt` |
 | Gộp file nhỏ (bảo trì Iceberg) | `docker compose --profile realtime stop` rồi `docker compose --profile jobs run --rm maintenance` |
+| Liệt kê lệnh tắt (`make up`, `make test`, `make demo`, `make gold`, `make dbt`...) | `make help` |
+| Chạy thử cả pipeline trên dữ liệu tự sinh | `make demo` |
+| Chỉ chạy unit test của dbt | `docker compose --profile jobs run --rm dbt test --select "test_type:unit"` |
+| Xem dữ liệu Bronze/Silver/Gold có còn mới không | `docker compose --profile jobs run --rm dbt source freshness` |
 | Dọn file cũ trên kho S3 (Nessie GC) | `docker compose --profile jobs run --rm nessie-gc` |
 | Bật / tắt dashboard | `docker compose --profile bi up -d` / `docker compose --profile bi stop` |
 | Lưu dashboard vừa sửa trên giao diện về code | `bash scripts/xuat_dashboard.sh` |
@@ -507,15 +540,19 @@ Real-time-Banking-Lakehouse/
 │       ├── pii.py                  # HMAC, tuổi, khoảng cách
 │       ├── tables.py               # DDL các bảng, bỏ trùng, biến đổi sang Silver
 │       ├── gold.py                 # Đặc trưng theo thẻ, WoE, chấm điểm, precision/recall/AUC/AP
+│       ├── versioning.py           # Tag Nessie cho mỗi lần xuất bản Gold, giữ N tag gần nhất
 │       └── streaming.py            # Đọc Kafka, in tiến độ (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ)
-├── tests/                          # 41 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + dữ liệu mẫu tự sinh
+├── tests/                          # 44 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 2 unit test dbt + dữ liệu mẫu tự sinh
+├── Makefile                        # Lệnh tắt: make help / up / test / demo / gold / dbt / reset
 ├── sql/                            # check_bronze / check_silver / check_gold / check_marts cho Trino
 └── scripts/
     ├── kiem_tra.sh                 # Kiểm tra sức khỏe toàn hệ thống bằng 1 lệnh
     ├── noi_airflow_co_san.sh       # Nối dự án vào Airflow có sẵn trên máy
     ├── go_me_ket.sh                # Gỡ mẻ streaming bị kẹt
     ├── reset.sh                    # Xóa sạch dữ liệu, làm lại từ đầu (hỏi xác nhận)
-    └── xuat_dashboard.sh           # Lưu dashboard Superset ngược về code
+    ├── xuat_dashboard.sh           # Lưu dashboard Superset ngược về code
+    ├── demo.sh                     # make demo: cả pipeline trên dữ liệu tự sinh
+    └── tao_du_lieu_demo.py         # Sinh dữ liệu demo đúng định dạng Sparkov
 ```
 
 ## Bản đồ cổng
@@ -542,7 +579,7 @@ Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dư
 - [x] **Giai đoạn 5.1** — Sửa sau review: thêm đặc trưng `spend_24h` (tổng tiền thẻ tiêu trong 24 giờ trước) — TEST precision 0,62 → 0,71, recall 0,62 → 0,71, AP 0,66 → 0,79 (lựa chọn kiểm lại trên tập validation tách từ TRAIN); cổng chỉ mở cho 127.0.0.1, mật khẩu vào `.env`, cổng chất lượng ngay trong job gold, Average Precision + precision@k, log streaming (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ), README cho người clone từ GitHub
 - [x] **Giai đoạn 5.2** — DAG bảo trì tự dừng stream an toàn (đợi mẻ dở xong rồi mới compaction), Nessie GC hằng tuần, một pool Spark cho mọi DAG
 - [x] **Giai đoạn 5.3** — Trọng số scorecard bằng hồi quy logistic trên WoE, ngưỡng chọn trên tập validation: TEST precision 0,71 → 0,80, recall 0,71 → 0,76, AP 0,79 → 0,84
-- [ ] **Giai đoạn 5.4** — Phiên bản hóa scorecard (tag Nessie mỗi lần chạy), dbt `on_table_exists: replace` + freshness + contract, `make demo` không cần Kaggle
+- [x] **Giai đoạn 5.4** — Phiên bản hóa scorecard (tag Nessie mỗi lần chạy), dbt `on_table_exists: replace` + freshness + contract + unit test, `make demo` không cần Kaggle (CI chạy ở job `e2e`)
 - [ ] **Giai đoạn 6** — CD (đẩy image lên GHCR), benchmark trước/sau bảo trì, hoàn thiện README
 
 ## Nhật ký cải tiến
@@ -581,6 +618,17 @@ Ghi lại từng đợt cải tiến sau Giai đoạn 5: thay đổi gì, vì sa
 | Precision / recall / AP trên TEST | 0,71 / 0,71 / 0,79 | **0,80 / 0,76 / 0,84** |
 | Bảng `gold.scorecard` | WoE, IV | Thêm `weight`, `points`; đổi cột thì job tự thay bảng trong một commit |
 | Thời gian job gold | ~1 phút | ~2,7 phút (học 2 lần: cho validation và cho mô hình cuối) |
+### Giai đoạn 5.4 — Phiên bản hóa Gold, dbt an toàn hơn, chạy thử không cần Kaggle
+
+| Thay đổi | Trước | Sau |
+| --- | --- | --- |
+| Phiên bản mô hình | `gold.scorecard` bị ghi đè mỗi lần chạy, không biết cảnh báo do bản scorecard nào sinh ra | Cột `run_id` ở `transaction_features`, `fraud_alerts`, `scorecard`; mỗi lần xuất bản gắn tag Nessie `gold-<thời gian>-<run_id>` (ghi vào `model_metrics.nessie_tag`), giữ 10 tag gần nhất. Thử thật: sửa bảng trên `main` (170 → 146 dòng), đọc qua tag vẫn đủ 170 dòng |
+| dbt thay bảng | `on_table_exists: drop` — trong lúc build, dashboard thấy bảng biến mất; build lỗi giữa chừng thì mất mart | `replace` (`CREATE OR REPLACE` của Iceberg, một commit); thử thật 3 lần liên tiếp trên bảng đã có |
+| Kiểu cột mart dashboard đọc | Đổi kiểu trong SQL thì dashboard vỡ âm thầm | Contract cho `kpi_summary`, `fct_daily_fraud`; thử cố ý đổi kiểu một cột → dbt chặn build |
+| Logic SQL | Chỉ có data test trên dữ liệu thật | 2 unit test dbt (mức rủi ro thẻ; KPI đọc lần đã xuất bản); thử cố ý bỏ điều kiện `published` → unit test báo đỏ |
+| Độ tươi dữ liệu | Tính tay trong `kiem_tra.sh` | `dbt source freshness` (cảnh báo sau 6 giờ với Bronze/Silver, 26 giờ với `model_metrics`), task `dbt_freshness` trong DAG daily |
+| Chạy thử | Phải có tài khoản Kaggle, tải 480 MB | `make demo`: dữ liệu tự sinh có quy luật gian lận, cả pipeline batch ~10 phút, precision khoảng 0,71 · recall 0,71; CI chạy ở job `e2e`; tự dừng nếu máy đã có dữ liệu thật |
+| Lệnh tắt | Gõ `docker compose --profile ... run --rm ...` | `Makefile`: `make help / up / test / demo / gold / dbt / gc / check / reset` |
 
 > Mật khẩu mặc định `admin / password` chỉ dùng cho môi trường học tập trên máy cá nhân, và mọi cổng chỉ mở cho `127.0.0.1`. Đổi trong `.env` (xem `.env.example`).
 
