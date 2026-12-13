@@ -4,7 +4,8 @@ Airflow nào (Airflow 2.4+ hoặc 3.x, Airflow riêng của dự án hay Airflow
 
     lakehouse_daily        hằng ngày 02:00 UTC : gold_scoring -> dbt_build
     lakehouse_backfill     chạy tay            : 18 task, mỗi task nạp một tháng fraudTrain
-    lakehouse_maintenance  Chủ nhật 03:00 UTC  : compact_tables (gộp file nhỏ Iceberg)
+    lakehouse_maintenance  Chủ nhật 03:00 UTC  : pause_streams -> compact_tables -> resume_streams
+                                                -> nessie_gc (dọn file không còn commit nào dùng)
 
 Mỗi task chạy trong MỘT CONTAINER RIÊNG (DockerOperator), dùng đúng image mà docker compose
 dùng: Airflow chỉ điều phối (khi nào chạy, thứ tự, chạy lại khi lỗi), việc nặng do container
@@ -14,6 +15,10 @@ Airflow cần 3 thứ (xem README / sổ tay Bước 4.4):
   - quyền dùng Docker trên máy: gắn /var/run/docker.sock + nhóm docker (group_add)
   - biến HOST_PROJECT_DIR = đường dẫn TUYỆT ĐỐI tới thư mục dự án TRÊN MÁY
   - biến PII_HMAC_KEY (job backfill cần để băm số thẻ)
+
+Mọi task Spark dùng chung pool LAKEHOUSE_SPARK_POOL (Airflow riêng của dự án: pool
+"lakehouse_spark" 1 slot, tạo lúc khởi động) -> daily, backfill, bảo trì không bao giờ chạy
+CÙNG LÚC nhiều container Spark 3 GB trên máy 16 GB. Không đặt biến = "default_pool" như cũ.
 """
 
 import os
@@ -24,9 +29,11 @@ from airflow.providers.docker.operators.docker import DockerOperator
 from docker.types import Mount
 
 try:                                    # Airflow 3
-    from airflow.sdk import DAG
+    from airflow.sdk import DAG, get_current_context, task
 except ImportError:                     # Airflow 2.4+
     from airflow import DAG
+    from airflow.decorators import task
+    from airflow.operators.python import get_current_context
 
 PROJECT_DIR = os.environ.get("HOST_PROJECT_DIR", "")
 if not os.path.isabs(PROJECT_DIR):
@@ -38,6 +45,16 @@ if not os.path.isabs(PROJECT_DIR):
 
 SPARK_IMAGE = os.environ.get("SPARK_IMAGE", "lakehouse-spark:3.5.9-iceberg1.10.0")
 DBT_IMAGE = os.environ.get("DBT_IMAGE", "lakehouse-dbt:1.11.16")
+NESSIE_GC_IMAGE = os.environ.get("NESSIE_GC_IMAGE", "ghcr.io/projectnessie/nessie-gc:0.108.8")
+# Giữ lại lịch sử (time travel) bao lâu: file chỉ còn được commit CŨ HƠN mốc này dùng thì bị xóa
+NESSIE_GC_CUTOFF = os.environ.get("NESSIE_GC_CUTOFF", "P7D")
+SPARK_POOL = os.environ.get("LAKEHOUSE_SPARK_POOL", "default_pool")
+# Container streaming và checkpoint của từng query (bronze_ingestion.py, silver_transformation.py)
+STREAMS = {
+    "bronze-stream": ["bronze_transactions", "bronze_dlq_iceberg", "bronze_dlq_kafka"],
+    "silver-stream": ["silver_from_kafka"],
+}
+CHECKPOINT_DIR = "/opt/spark/checkpoints"
 NETWORK = os.environ.get("LAKEHOUSE_NETWORK", "lakehouse")
 DOCKER_URL = "unix://var/run/docker.sock"
 MONTHS = [f"2019-{m:02d}" for m in range(1, 13)] + [f"2020-{m:02d}" for m in range(1, 7)]
@@ -76,6 +93,7 @@ def spark_kwargs(with_datasets: bool = False) -> dict:
         mount_tmp_dir=False,      # Airflow cũng chạy trong container: không gắn thư mục tạm
         auto_remove="force",      # xong (kể cả lỗi) thì xóa container; log đã nằm trong Airflow
         mem_limit="3g",
+        pool=SPARK_POOL,
     )
 
 
@@ -89,6 +107,119 @@ def dbt_job(task_id: str, command: str = "build") -> DockerOperator:
                           mounts=[_bind("dbt", "/dbt")], network_mode=NETWORK,
                           docker_url=DOCKER_URL, mount_tmp_dir=False, auto_remove="force",
                           mem_limit="1g")
+
+
+def nessie_gc_job(task_id: str = "nessie_gc") -> DockerOperator:
+    """Nessie GC: xóa file Parquet/metadata mà KHÔNG commit nào trong mốc giữ lại còn dùng
+    (file cũ sau compaction, bảng gold bị ghi đè...). Giống service 'nessie-gc' trong compose."""
+    return DockerOperator(
+        task_id=task_id, image=NESSIE_GC_IMAGE,
+        command=["gc", "--uri", "http://nessie:19120/api/v2", "--inmemory",
+                 "--default-cutoff", NESSIE_GC_CUTOFF,
+                 "--iceberg", "s3.endpoint=http://minio:9000,s3.path-style-access=true"],
+        environment={"AWS_REGION": "us-east-1", "JAVA_TOOL_OPTIONS": "-Xmx512m"},
+        private_environment={"AWS_ACCESS_KEY_ID": os.environ.get("S3_ACCESS_KEY", "admin"),
+                             "AWS_SECRET_ACCESS_KEY": os.environ.get("S3_SECRET_KEY", "password")},
+        network_mode=NETWORK, docker_url=DOCKER_URL, mount_tmp_dir=False,
+        auto_remove="force", mem_limit="1g")
+
+
+# ------------------------------------------------------------------ dừng / bật stream ---
+# Bảo trì Iceberg phải chạy khi KHÔNG có stream nào đang ghi (xem iceberg_maintenance.py), và
+# checkpoint phải "sạch": mẻ nào đã lên kế hoạch (offsets/N) thì cũng đã hoàn thành (commits/N).
+# Nếu dừng đúng lúc một mẻ đang chạy, mẻ đó có thể đã commit vào Iceberg nhưng chưa kịp ghi
+# commits/N. Lần bật sau Spark chạy lại mẻ N và chỉ nhận ra "đã ghi rồi" khi commit gần nhất
+# của bảng là của chính mẻ đó — nên phải cho stream làm xong mẻ dở TRƯỚC khi compaction chen
+# một commit khác vào. Không thì có thể ghi trùng.
+CHECK_SCRIPT = r"""
+for d in "$@"; do
+  off=$(ls /cp/$d/offsets 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -n 1)
+  com=$(ls /cp/$d/commits 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -n 1)
+  echo "$d ${off:--1} ${com:--1}"
+done
+"""
+
+
+def unfinished_batches(report: str) -> dict:
+    """Dòng "<checkpoint> <mẻ lên kế hoạch cuối> <mẻ hoàn thành cuối>" -> {checkpoint: mẻ dở}."""
+    out = {}
+    for line in report.strip().splitlines():
+        name, planned, done = line.split()
+        if int(planned) > int(done):
+            out[name] = int(planned)
+    return out
+
+
+def _docker():
+    import docker
+    return docker.DockerClient(base_url=DOCKER_URL)
+
+
+def _check_checkpoints(client, volume: str) -> dict:
+    names = [cp for cps in STREAMS.values() for cp in cps]
+    report = client.containers.run(
+        SPARK_IMAGE, ["-c", CHECK_SCRIPT, "check", *names], entrypoint="bash", user="0",
+        volumes={volume: {"bind": "/cp", "mode": "ro"}}, remove=True, network_mode="none")
+    return unfinished_batches(report.decode())
+
+
+def _wait_finished(client, volume: str, container: str, pending: dict, timeout_s: int) -> None:
+    """Bật lại `container`, đợi tới khi các mẻ dở của nó đã có commits/N, rồi dừng lại."""
+    import time
+    mine = {cp: n for cp, n in pending.items() if cp in STREAMS[container]}
+    c = client.containers.get(container)
+    print(f"{container}: con me dang do {mine} -> bat lai cho chay xong", flush=True)
+    c.start()
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        time.sleep(10)
+        still = _check_checkpoints(client, volume)
+        if not any(cp in still and still[cp] <= n for cp, n in mine.items()):
+            break
+    c.stop(timeout=60)
+
+
+@task
+def pause_streams() -> list:
+    """Dừng các container streaming đang chạy và bảo đảm checkpoint không còn mẻ dở."""
+    client = _docker()
+    containers = {}
+    for name in STREAMS:
+        try:
+            containers[name] = client.containers.get(name)
+        except Exception:                       # docker.errors.NotFound: chưa bật realtime
+            print(f"{name}: khong co container, bo qua", flush=True)
+    stopped = [n for n, c in containers.items() if c.status == "running"]
+    # Ghi ngay để resume_streams vẫn bật lại được kể cả khi task này lỗi ở bước sau
+    get_current_context()["ti"].xcom_push(key="stopped", value=stopped)
+    for name in stopped:
+        print(f"{name}: dung (doi toi da 60 giay)", flush=True)
+        containers[name].stop(timeout=60)
+    if not containers:
+        return stopped
+
+    volume = next(m["Name"] for c in containers.values() for m in c.attrs["Mounts"]
+                  if m["Destination"] == CHECKPOINT_DIR)
+    for _ in range(3):
+        pending = _check_checkpoints(client, volume)
+        if not pending:
+            print("Checkpoint sach: khong con me nao dang do", flush=True)
+            return stopped
+        for name in containers:
+            if any(cp in STREAMS[name] for cp in pending):
+                _wait_finished(client, volume, name, pending, timeout_s=600)
+    raise RuntimeError(f"Checkpoint van con me dang do sau 3 lan thu: {pending}. "
+                       "Khong bao tri de tranh ghi trung; xem log job streaming.")
+
+
+@task(trigger_rule="all_done")
+def resume_streams() -> None:
+    """Bật lại đúng các container mà pause_streams đã dừng (kể cả khi bảo trì lỗi)."""
+    stopped = get_current_context()["ti"].xcom_pull(task_ids="pause_streams", key="stopped")
+    client = _docker()
+    for name in stopped or []:
+        print(f"{name}: bat lai", flush=True)
+        client.containers.get(name).start()
 
 
 # ------------------------------------------------------------------ 3 DAG -----------
@@ -123,11 +254,18 @@ with DAG(
 
 with DAG(
     dag_id="lakehouse_maintenance",
-    description="Compaction Iceberg + do truoc/sau",
+    description="Dung stream an toan, compaction Iceberg + do truoc/sau, bat lai, Nessie GC",
     schedule="0 3 * * 0",                  # Chủ nhật
     start_date=START,
     catchup=False,
     max_active_runs=1,
     tags=["lakehouse", "iceberg"],
 ):
-    spark_job("compact_tables", "iceberg_maintenance.py")
+    # Stream chỉ ngừng trong lúc compaction. Nessie GC chạy SAU khi bật lại: nó không xóa file nào
+    # mới hơn lúc bắt đầu quét (--max-file-modification mặc định), nên chạy song song stream được.
+    # GC cũng phụ thuộc compact_tables: compaction lỗi -> GC không chạy -> lần chạy DAG báo ĐỎ
+    # (resume_streams luôn chạy nên không thể làm task cuối quyết định màu của lần chạy).
+    compact = spark_job("compact_tables", "iceberg_maintenance.py")
+    gc = nessie_gc_job()
+    pause_streams() >> compact >> resume_streams() >> gc
+    compact >> gc

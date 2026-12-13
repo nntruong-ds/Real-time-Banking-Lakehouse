@@ -20,10 +20,10 @@ Job này, với từng bảng:
 
 Không chạy expire_snapshots / remove_orphan_files: với Nessie, việc dọn snapshot và file thừa
 do Nessie GC đảm nhiệm (Nessie biết file nào còn được branch/tag khác dùng; hai thủ tục
-kia của Iceberg thì không).
+kia của Iceberg thì không) — service 'nessie-gc', chạy ngay sau job này trong DAG bảo trì.
 
-Chạy:   docker compose --profile jobs run --rm maintenance
-        (hoặc DAG lakehouse_maintenance trong Airflow)
+Chạy:   docker compose --profile realtime stop && docker compose --profile jobs run --rm maintenance
+        (hoặc DAG lakehouse_maintenance trong Airflow: tự dừng stream an toàn rồi bật lại)
 """
 
 import os

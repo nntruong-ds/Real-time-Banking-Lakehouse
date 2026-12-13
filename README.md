@@ -146,7 +146,9 @@ Dữ liệu thật không có lỗi hay bản trùng, nên producer **cài thêm
 - **Bảo trì Iceberg: mỗi bảng một commit** (tắt `partial-progress`): metadata mà Nessie trả về chỉ chứa snapshot hiện tại, nên commit từng phần làm các commit sau không kiểm được lịch sử (`Cannot determine history`). Cũng vì vậy phải tắt luồng streaming khi bảo trì.
 - **Dashboard dạng code**: Superset chỉ đọc `marts.*`; mọi phép tính (p50/p95, tỷ lệ tiền chặn được...) nằm trong dbt, có test. Dashboard được export thành YAML trong `superset/` và nạp lại mỗi lần container khởi động — sửa trên giao diện xong thì `bash scripts/xuat_dashboard.sh` để lưu ngược về git.
 - **Độ trễ đầu-cuối đo trên dữ liệu thật**: `kafka_timestamp` (lúc producer gửi, ở Bronze) → `silver_time` (lúc mẻ streaming bắt đầu xử lý; chưa gồm vài giây ghi + commit của mẻ, xem log `xu ly ... giay`), lấy p50/p95 trên mọi giao dịch đi qua stream (`marts.fct_stream_latency`, `marts.kpi_summary`).
-- **Bảo trì Iceberg không dùng `expire_snapshots`/`remove_orphan_files`**: với Nessie, dọn snapshot và file thừa là việc của Nessie GC (biết file nào còn được branch/tag khác dùng). Job chỉ gộp file (`rewrite_data_files`) và manifest (`rewrite_manifests`). **Lưu ý: dự án CHƯA chạy Nessie GC** — file cũ sau mỗi lần gộp vẫn nằm trên kho S3 và dung lượng tăng dần; thêm job Nessie GC hằng tuần nằm trong kế hoạch tiếp theo.
+- **Bảo trì Iceberg không dùng `expire_snapshots`/`remove_orphan_files`**: với Nessie, dọn snapshot và file thừa là việc của Nessie GC (biết file nào còn được branch/tag khác dùng). Job chỉ gộp file (`rewrite_data_files`) và manifest (`rewrite_manifests`); sau đó DAG bảo trì chạy **Nessie GC** (`nessie-gc gc`) xóa file mà không commit nào trong 7 ngày gần nhất (`NESSIE_GC_CUTOFF`) còn dùng — file cũ sau compaction, dữ liệu gold bị ghi đè. GC không xóa file nào mới hơn lúc bắt đầu quét, nên chạy được khi stream đang ghi.
+- **DAG bảo trì tự dừng stream một cách an toàn**: dừng `bronze-stream`/`silver-stream`, rồi kiểm tra checkpoint của cả 4 query. Mẻ nào đã lên kế hoạch (`offsets/N`) mà chưa hoàn thành (`commits/N`) — tức bị dừng giữa chừng, có thể đã commit vào Iceberg — thì bật lại stream cho làm xong mẻ đó trước. Lý do: khi chạy lại mẻ N, sink Iceberg chỉ nhận ra "đã ghi rồi" nếu commit gần nhất của bảng là của chính mẻ đó; để compaction chen vào trước thì có thể ghi trùng. Bảo trì xong (kể cả khi lỗi) thì chỉ bật lại đúng những stream đã dừng.
+- **Một pool Spark cho mọi DAG**: mọi task Spark xếp hàng qua pool `lakehouse_spark` (1 slot, tạo khi Airflow khởi động) — daily, backfill và bảo trì không bao giờ chạy cùng lúc nhiều container Spark 3 GB trên máy 16 GB.
 - **Cổng chất lượng ngay trong job gold**: precision/recall trên TEST dưới mức tối thiểu (mặc định 0,5, giống cổng của dbt) thì job **không ghi đè** các bảng gold — dashboard giữ kết quả của lần đạt gần nhất — nhưng vẫn ghi lần chạy đó vào `model_metrics` với `published = false` để biết vì sao bị chặn; `marts.kpi_summary` chỉ đọc lần đã xuất bản.
 - **Mọi cổng chỉ mở cho `127.0.0.1`**: Airflow giữ `docker.sock` (tương đương quyền root trên máy) và không yêu cầu đăng nhập, nên tuyệt đối không mở ra mạng LAN/wifi. Mật khẩu kho S3 và Postgres của Airflow đọc từ `.env` (để trống thì dùng mặc định cho máy cá nhân).
 
@@ -365,7 +367,8 @@ docker compose --profile jobs --profile airflow build dbt airflow     # làm 1 l
 **Chạy tay từng job:**
 
 ```bash
-docker compose --profile jobs run --rm maintenance   # gộp file nhỏ, in số file + thời gian truy vấn trước/sau
+docker compose --profile jobs run --rm maintenance   # gộp file nhỏ, in số file + thời gian truy vấn trước/sau (tắt realtime trước)
+docker compose --profile jobs run --rm nessie-gc     # xóa file không còn commit nào trong 7 ngày gần nhất dùng
 docker compose --profile jobs run --rm dbt           # dbt build: 3 bảng báo cáo + 18 test (gồm test đối soát)
 ```
 
@@ -379,7 +382,7 @@ docker compose --profile airflow up -d               # đợi ~1 phút, mở htt
 | --- | --- | --- |
 | `lakehouse_daily` | 02:00 UTC hằng ngày | `gold_scoring` → `dbt_build` |
 | `lakehouse_backfill` | chạy tay | 18 task, mỗi task nạp một tháng của fraudTrain (chạy lại không trùng) |
-| `lakehouse_maintenance` | 03:00 UTC Chủ nhật | gộp file nhỏ mọi bảng, ghi `ops.maintenance_log` |
+| `lakehouse_maintenance` | 03:00 UTC Chủ nhật | `pause_streams` (dừng stream, đợi mẻ dở xong) → `compact_tables` (gộp file nhỏ, ghi `ops.maintenance_log`) → `resume_streams` (luôn chạy) → `nessie_gc` (xóa file cũ) |
 
 **Đã có sẵn Airflow trên máy** (2.4+ hoặc 3.x, chạy bằng docker compose)? Không cần bật Airflow riêng, chỉ cần:
 
@@ -387,7 +390,7 @@ docker compose --profile airflow up -d               # đợi ~1 phút, mở htt
 bash scripts/noi_airflow_co_san.sh
 ```
 
-Script tìm Airflow đang chạy, in ra phiên bản và việc sẽ làm, hỏi xác nhận, rồi thêm `docker-compose.override.yml` vào thư mục dự án Airflow đó (không sửa file nào có sẵn): gắn `airflow/dags` vào `dags/lakehouse`, cho quyền dùng Docker, đặt `HOST_PROJECT_DIR` và đọc `PII_HMAC_KEY` từ `.env` của dự án này. Gỡ: xóa file override rồi `docker compose up -d` trong thư mục Airflow. Toàn bộ DAG nằm trong **một file** `airflow/dags/lakehouse_dags.py` chạy được trên cả Airflow 2 và 3.
+Script tìm Airflow đang chạy, in ra phiên bản và việc sẽ làm, hỏi xác nhận, rồi thêm `docker-compose.override.yml` vào thư mục dự án Airflow đó (không sửa file nào có sẵn): gắn `airflow/dags` vào `dags/lakehouse`, cho quyền dùng Docker, đặt `HOST_PROJECT_DIR` và đọc `PII_HMAC_KEY` từ `.env` của dự án này. Gỡ: xóa file override rồi `docker compose up -d` trong thư mục Airflow. Toàn bộ DAG nằm trong **một file** `airflow/dags/lakehouse_dags.py` chạy được trên cả Airflow 2 và 3. Muốn các task Spark xếp hàng một-lúc-một như Airflow riêng của dự án: `airflow pools set lakehouse_spark 1 "Spark"` trong Airflow đó và đặt biến `LAKEHOUSE_SPARK_POOL=lakehouse_spark` (không đặt thì dùng `default_pool` như cũ).
 
 DAG mới tạo ở trạng thái tạm dừng: bật công tắc bên trái tên DAG, rồi bấm ▶ (Trigger) để chạy ngay. Xem kết quả bằng [`sql/check_marts.sql`](sql/check_marts.sql): tiền gian lận chặn được (câu 2), số file và thời gian truy vấn trước/sau bảo trì (câu 6).
 
@@ -425,7 +428,8 @@ Dashboard nằm trong `superset/` dạng YAML. Sửa trên giao diện xong: `ba
 | Sửa `replay.py` hoặc Dockerfile | `docker compose --profile realtime --profile jobs build` rồi `docker compose --profile realtime up -d` |
 | Tính lại tầng Gold và điểm gian lận | `docker compose --profile jobs run --rm gold` |
 | Dựng lại bảng báo cáo + chạy test đối soát | `docker compose --profile jobs run --rm dbt` |
-| Gộp file nhỏ (bảo trì Iceberg) | `docker compose --profile jobs run --rm maintenance` |
+| Gộp file nhỏ (bảo trì Iceberg) | `docker compose --profile realtime stop` rồi `docker compose --profile jobs run --rm maintenance` |
+| Dọn file cũ trên kho S3 (Nessie GC) | `docker compose --profile jobs run --rm nessie-gc` |
 | Bật / tắt dashboard | `docker compose --profile bi up -d` / `docker compose --profile bi stop` |
 | Lưu dashboard vừa sửa trên giao diện về code | `bash scripts/xuat_dashboard.sh` |
 | Bật / tắt Airflow | `docker compose --profile airflow up -d` / `docker compose --profile airflow stop` |
@@ -532,7 +536,8 @@ Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dư
 - [x] **Giai đoạn 4** — dbt (mart + test đối soát + cổng chất lượng), Airflow (gold → dbt hằng ngày, backfill theo tháng), bảo trì Iceberg đo trước/sau
 - [x] **Giai đoạn 5** — Superset dashboard dạng code; độ trễ streaming p50/p95 đo thật
 - [x] **Giai đoạn 5.1** — Sửa sau review: thêm đặc trưng `spend_24h` (tổng tiền thẻ tiêu trong 24 giờ trước) — TEST precision 0,62 → 0,71, recall 0,62 → 0,71, AP 0,66 → 0,79 (lựa chọn kiểm lại trên tập validation tách từ TRAIN); cổng chỉ mở cho 127.0.0.1, mật khẩu vào `.env`, cổng chất lượng ngay trong job gold, Average Precision + precision@k, log streaming (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ), README cho người clone từ GitHub
-- [ ] **Giai đoạn 5.2** — DAG bảo trì tự dừng/bật stream an toàn, Nessie GC, scorecard dùng hồi quy logistic trên WoE và chọn ngưỡng trên tập validation, phiên bản hóa scorecard, `make demo` không cần Kaggle
+- [x] **Giai đoạn 5.2** — DAG bảo trì tự dừng stream an toàn (đợi mẻ dở xong rồi mới compaction), Nessie GC hằng tuần, một pool Spark cho mọi DAG
+- [ ] **Giai đoạn 5.3** — Scorecard dùng hồi quy logistic trên WoE và chọn ngưỡng trên tập validation, phiên bản hóa scorecard, `make demo` không cần Kaggle
 - [ ] **Giai đoạn 6** — CD (đẩy image lên GHCR), benchmark trước/sau bảo trì, hoàn thiện README
 
 > Mật khẩu mặc định `admin / password` chỉ dùng cho môi trường học tập trên máy cá nhân, và mọi cổng chỉ mở cho `127.0.0.1`. Đổi trong `.env` (xem `.env.example`).

@@ -381,6 +381,29 @@ services:
     restart: "no"
     mem_limit: 3g
 
+  # Nessie GC: xóa file Parquet / metadata mà không commit nào trong NESSIE_GC_CUTOFF (mặc định
+  # 7 ngày) gần nhất còn dùng — file cũ sau compaction, dữ liệu gold bị ghi đè... Không xóa file
+  # nào mới hơn lúc bắt đầu quét, nên chạy được khi stream đang ghi. DAG bảo trì gọi hằng tuần.
+  #   docker compose --profile jobs run --rm nessie-gc
+  nessie-gc:
+    image: ghcr.io/projectnessie/nessie-gc:0.108.8
+    container_name: nessie-gc
+    profiles: [jobs]
+    command: ["gc", "--uri", "http://nessie:19120/api/v2", "--inmemory",
+              "--default-cutoff", "${NESSIE_GC_CUTOFF:-P7D}",
+              "--iceberg", "s3.endpoint=http://minio:9000,s3.path-style-access=true"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-admin}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-password}
+      AWS_REGION: us-east-1
+      JAVA_TOOL_OPTIONS: -Xmx512m
+    depends_on:
+      nessie:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 1g
+    networks: [lakehouse]
+
   # dbt (Giai đoạn 4): dựng bảng báo cáo iceberg.marts.* bằng SQL trên Trino + test đối soát.
   #   docker compose --profile jobs run --rm dbt              # = dbt build (model + test)
   #   docker compose --profile jobs run --rm dbt test         # chỉ chạy test
@@ -429,8 +452,17 @@ services:
     image: lakehouse-airflow:3.3.2
     container_name: airflow
     profiles: [airflow]
-    command: standalone
+    # Tạo pool "lakehouse_spark" 1 slot trước khi chạy: mọi task Spark của 3 DAG xếp hàng qua pool
+    # này -> không bao giờ có 2 container Spark 3 GB chạy cùng lúc (xem lakehouse_dags.py).
+    command:
+      - bash
+      - -c
+      - >-
+        airflow db migrate &&
+        airflow pools set lakehouse_spark 1 "Moi luc mot container Spark (may 16 GB)" &&
+        exec airflow standalone
     environment:
+      LAKEHOUSE_SPARK_POOL: lakehouse_spark
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:-airflow}@airflow-db:5432/airflow
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
@@ -447,6 +479,7 @@ services:
       PII_HMAC_KEY: ${PII_HMAC_KEY:-}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:-admin}     # DAG chuyển tiếp cho container Spark
       S3_SECRET_KEY: ${S3_SECRET_KEY:-password}
+      NESSIE_GC_CUTOFF: ${NESSIE_GC_CUTOFF:-P7D}
     volumes:
       - ./airflow/dags:/opt/airflow/dags:ro
       - airflow-logs:/opt/airflow/logs
