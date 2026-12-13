@@ -1,11 +1,14 @@
 -- MỘT dòng chứa mọi con số chính cho dashboard (và cho CV):
 -- kết quả mô hình trên TEST, tiền gian lận chặn được, độ trễ streaming p50/p95.
 with model as (
-    select run_time, precision, recall, f1, roc_auc, alerts
+    select run_time, precision, recall, f1, roc_auc, average_precision, alerts
     from {{ source('gold', 'model_metrics') }}
     where split = 'test'
       and is_chosen
-      and run_time = (select max(run_time) from {{ source('gold', 'model_metrics') }})
+      -- lần chạy ĐÃ xuất bản gần nhất (khớp dữ liệu đang nằm trong các bảng gold); lần bị cổng
+      -- chất lượng chặn có published = false. Dòng cũ (trước khi có cột) = NULL = đã xuất bản.
+      and run_time = (select max(run_time) from {{ source('gold', 'model_metrics') }}
+                      where coalesce(published, true))
 ),
 money as (
     select sum(frauds)               as frauds,
@@ -26,6 +29,7 @@ select
     round(model.recall, 3)                                                as recall,
     round(model.f1, 3)                                                    as f1,
     round(model.roc_auc, 3)                                               as roc_auc,
+    round(model.average_precision, 3)                                     as average_precision,
     model.alerts,
     money.frauds,
     money.frauds_caught,

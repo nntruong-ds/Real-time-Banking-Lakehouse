@@ -9,9 +9,10 @@ from datetime import datetime, timedelta
 import pytest
 from pyspark.sql import functions as F
 
-from common.gold import (FEATURE_NAMES, add_bins, apply_scorecard, bin_by_edges, bin_counts,
-                         card_features, choose_threshold, evaluate, information_values, prf,
-                         roc_auc, thresholds_for_rates, train_scorecard, with_split)
+from common.gold import (FEATURE_NAMES, add_bins, apply_scorecard, average_precision,
+                         bin_by_edges, bin_counts, card_features, choose_threshold, evaluate,
+                         information_values, precision_at_k_daily, prf, roc_auc,
+                         thresholds_for_rates, train_scorecard, with_split)
 from common.tables import dedup_batch, to_silver, valid_rows
 from helpers import validated_from_events
 from replay import row_to_event
@@ -139,6 +140,32 @@ def test_evaluate_and_auc(spark):
     assert auc["perfect"] == pytest.approx(1.0)
     assert auc["ties"] == pytest.approx(0.5)     # điểm bằng nhau = đoán mò
 
+    ap = average_precision(df)
+    # xếp hạng 3.0(gian lận) 2.0 1.0(gian lận) 0.0: precision lúc bắt được từng vụ = 1/1 và 2/3
+    assert ap["test"] == pytest.approx((1.0 + 2 / 3) / 2)
+    assert ap["perfect"] == pytest.approx(1.0)
+    assert ap["ties"] == pytest.approx(0.5)      # cùng điểm = một mức: precision 1/2
+
+
+def test_precision_at_k_daily(spark):
+    d1, d2 = datetime(2020, 7, 1, 10), datetime(2020, 7, 2, 10)
+    df = spark.createDataFrame(
+        [("t1", "test", d1, 9.0, 1), ("t2", "test", d1, 8.0, 0), ("t3", "test", d1, 1.0, 1),
+         ("t4", "test", d2, 5.0, 1), ("t5", "test", d2, 4.0, 1)],
+        "transaction_id string, split string, event_time timestamp, score double, is_fraud int")
+    # ngày 1: top-2 = t1 (gian lận), t2 -> 0.5; ngày 2: top-2 đều gian lận -> 1.0
+    assert precision_at_k_daily(df, 2)["test"] == pytest.approx(0.75)
+    assert precision_at_k_daily(df, 1)["test"] == pytest.approx(1.0)
+
+
+def test_quality_gate():
+    from gold_scoring import MIN_TEST_PRECISION, quality_gate
+    ok = {"precision": MIN_TEST_PRECISION + 0.1, "recall": 0.9}
+    assert quality_gate(ok) == []
+    assert quality_gate(None) == []              # chưa có TEST -> không chặn
+    bad = quality_gate({"precision": 0.1, "recall": 0.2})
+    assert len(bad) == 2 and "precision" in bad[0] and "recall" in bad[1]
+
 
 # ------------------------------------------------------------------ đầu-cuối ------
 def test_end_to_end_on_sample_data(spark, key):
@@ -157,4 +184,5 @@ def test_end_to_end_on_sample_data(spark, key):
     assert {m["split"] for m in metrics} == {"train", "test"}
     assert choose_threshold(metrics)["split"] == "train"
     assert set(roc_auc(scored)) == {"train", "test"}
+    assert all(0.0 <= v <= 1.0 for v in average_precision(scored).values() if v is not None)
     assert scored.where("score IS NULL").count() == 0

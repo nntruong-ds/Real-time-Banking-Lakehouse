@@ -38,7 +38,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       # Cùng phiên bản Spark với image chạy thật (docker/spark/Dockerfile)
-      - run: pip install pyspark==3.5.6 -r docker/spark/requirements-spark.txt
+      - run: pip install pyspark==3.5.9 -r docker/spark/requirements-spark.txt
       - run: python -m pytest -q tests
 
   dbt:

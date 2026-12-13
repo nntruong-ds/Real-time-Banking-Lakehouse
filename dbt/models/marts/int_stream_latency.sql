@@ -1,7 +1,9 @@
 {{ config(materialized='ephemeral') }}
 -- Độ trễ của TỪNG giao dịch đi qua luồng streaming:
 --   từ lúc producer gửi vào Kafka (kafka_timestamp, ghi ở Bronze)
---   tới lúc giao dịch đã nằm trong Silver (silver_time = lúc mẻ streaming ghi xong).
+--   tới lúc mẻ streaming xử lý giao dịch đó (silver_time = current_timestamp() của mẻ, tức lúc
+--   mẻ BẮT ĐẦU chạy). Chưa gồm thời gian ghi + commit vào Iceberg của mẻ (thường vài giây,
+--   xem "xu ly ... giay" trong log silver-stream) -> số đo hơi thấp hơn độ trễ thật.
 -- Bronze có thể có bản trùng (producer cố ý gửi trùng) -> lấy lần gửi ĐẦU TIÊN.
 with sent as (
     select transaction_id, min(kafka_timestamp) as kafka_ts

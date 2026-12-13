@@ -65,7 +65,8 @@ def spark_kwargs(with_datasets: bool = False) -> dict:
         mounts.append(_bind("datasets", "/data"))
     return dict(
         image=SPARK_IMAGE,
-        environment={"AWS_ACCESS_KEY_ID": "admin", "AWS_SECRET_ACCESS_KEY": "password",
+        environment={"AWS_ACCESS_KEY_ID": os.environ.get("S3_ACCESS_KEY", "admin"),
+                     "AWS_SECRET_ACCESS_KEY": os.environ.get("S3_SECRET_KEY", "password"),
                      "AWS_REGION": "us-east-1"},
         # không hiện trên giao diện Airflow
         private_environment={"PII_HMAC_KEY": os.environ.get("PII_HMAC_KEY", "")},

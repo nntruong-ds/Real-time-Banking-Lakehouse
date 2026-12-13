@@ -17,6 +17,7 @@
 #
 # Mọi image đều ghim phiên bản cụ thể để lần chạy nào cũng giống nhau.
 # RAM ước tính: hạ tầng ~4,5 GB; thêm realtime ~4 GB.
+# Mọi cổng chỉ mở cho 127.0.0.1 (máy này); mật khẩu kho S3 / Airflow DB đặt trong .env.
 # =============================================================================
 
 name: realtime-banking-lakehouse
@@ -27,8 +28,8 @@ x-spark: &spark
     context: .
     dockerfile: docker/spark/Dockerfile
   environment: &spark-env
-    AWS_ACCESS_KEY_ID: admin
-    AWS_SECRET_ACCESS_KEY: password
+    AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-admin}
+    AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-password}
     AWS_REGION: us-east-1
     KAFKA_BOOTSTRAP: kafka:29092
     CHECKPOINT_ROOT: /opt/spark/checkpoints
@@ -53,14 +54,14 @@ services:
     image: rustfs/rustfs:1.0.0
     container_name: object-store
     environment:
-      RUSTFS_ACCESS_KEY: admin
-      RUSTFS_SECRET_KEY: password
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-admin}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-password}
       RUSTFS_CONSOLE_ENABLE: "true"
       RUSTFS_SERVER_DOMAINS: minio
       RUSTFS_OBS_LOG_STDOUT_ENABLED: "true"
     ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # giao diện web
+      - "127.0.0.1:9000:9000"   # S3 API
+      - "127.0.0.1:9001:9001"   # giao diện web
     volumes:
       - object-data:/data
     healthcheck:
@@ -81,13 +82,16 @@ services:
     depends_on:
       object-store:
         condition: service_healthy
+    environment:
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-admin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-password}
     entrypoint: /bin/sh
     command:
       - -c
       - >-
-        curl -sf -o /dev/null --aws-sigv4 aws:amz:us-east-1:s3 --user admin:password
+        curl -sf -o /dev/null --aws-sigv4 aws:amz:us-east-1:s3 --user "$${S3_ACCESS_KEY}:$${S3_SECRET_KEY}"
         --head http://object-store:9000/warehouse ||
-        curl -sSf --aws-sigv4 aws:amz:us-east-1:s3 --user admin:password
+        curl -sSf --aws-sigv4 aws:amz:us-east-1:s3 --user "$${S3_ACCESS_KEY}:$${S3_SECRET_KEY}"
         -X PUT http://object-store:9000/warehouse
         && echo 'Bucket warehouse da san sang'
     restart: "no"
@@ -129,7 +133,7 @@ services:
       create-bucket:
         condition: service_completed_successfully
     ports:
-      - "19120:19120"
+      - "127.0.0.1:19120:19120"
     environment:
       # Lưu metadata vào Postgres thay vì RAM
       nessie.version.store.type: JDBC2
@@ -145,8 +149,8 @@ services:
       nessie.catalog.service.s3.default-options.path-style-access: "true"
       nessie.catalog.service.s3.default-options.region: us-east-1
       nessie.catalog.service.s3.default-options.access-key: urn:nessie-secret:quarkus:nessie.catalog.secrets.access-key
-      nessie.catalog.secrets.access-key.name: admin
-      nessie.catalog.secrets.access-key.secret: password
+      nessie.catalog.secrets.access-key.name: ${S3_ACCESS_KEY:-admin}
+      nessie.catalog.secrets.access-key.secret: ${S3_SECRET_KEY:-password}
     healthcheck:
       # Cổng quản trị 9000 nằm trong container Nessie, không đụng cổng 9000 của kho S3
       test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/9000 && printf 'GET /q/health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
@@ -165,7 +169,7 @@ services:
     image: apache/kafka:3.9.0
     container_name: kafka
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -206,7 +210,11 @@ services:
       nessie:
         condition: service_healthy
     ports:
-      - "8085:8080"
+      - "127.0.0.1:8085:8080"
+    environment:
+      # iceberg.properties đọc 2 biến này bằng ${ENV:...}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-admin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-password}
     volumes:
       - ./docker/trino/catalog/iceberg.properties:/etc/trino/catalog/iceberg.properties:ro
       # Heap cố định 2 GB, chừa ~1 GB cho bộ nhớ ngoài heap (đọc S3, Parquet).
@@ -262,7 +270,7 @@ services:
       nessie:
         condition: service_healthy
     ports:
-      - "4040:4040"   # Spark UI của job Bronze
+      - "127.0.0.1:4040:4040"   # Spark UI của job Bronze
     restart: unless-stopped
     mem_limit: 2560m   # heap 2g + phần ngoài heap của JVM
 
@@ -286,7 +294,7 @@ services:
       nessie:
         condition: service_healthy
     ports:
-      - "4041:4040"   # Spark UI của job Silver
+      - "127.0.0.1:4041:4040"   # Spark UI của job Silver
     restart: unless-stopped
     mem_limit: 2560m   # heap 2g + phần ngoài heap của JVM
 
@@ -331,7 +339,7 @@ services:
       nessie:
         condition: service_healthy
     ports:
-      - "4042:4040"   # Spark UI của job backfill (chỉ mở khi đang chạy)
+      - "127.0.0.1:4042:4040"   # Spark UI của job backfill (chỉ mở khi đang chạy)
     restart: "no"
     mem_limit: 3g
 
@@ -352,7 +360,7 @@ services:
       nessie:
         condition: service_healthy
     ports:
-      - "4043:4040"   # Spark UI của job Gold (chỉ mở khi đang chạy)
+      - "127.0.0.1:4043:4040"   # Spark UI của job Gold (chỉ mở khi đang chạy)
     restart: "no"
     mem_limit: 3g
 
@@ -369,7 +377,7 @@ services:
       nessie:
         condition: service_healthy
     ports:
-      - "4044:4040"   # Spark UI của job bảo trì (chỉ mở khi đang chạy)
+      - "127.0.0.1:4044:4040"   # Spark UI của job bảo trì (chỉ mở khi đang chạy)
     restart: "no"
     mem_limit: 3g
 
@@ -403,7 +411,7 @@ services:
     profiles: [airflow]
     environment:
       POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:-airflow}
       POSTGRES_DB: airflow
     volumes:
       - airflow-db-data:/var/lib/postgresql/data
@@ -424,10 +432,12 @@ services:
     command: standalone
     environment:
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@airflow-db:5432/airflow
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:-airflow}@airflow-db:5432/airflow
       AIRFLOW__CORE__LOAD_EXAMPLES: "False"
       AIRFLOW__CORE__PARALLELISM: "4"
-      # Môi trường học tập trên máy cá nhân: không cần đăng nhập, ai mở cũng là admin
+      # Môi trường học tập trên máy cá nhân: không cần đăng nhập, ai mở cũng là admin.
+      # Chỉ an toàn vì cổng 8089 chỉ mở cho 127.0.0.1: Airflow giữ docker.sock (= quyền root trên máy),
+      # nên ĐỪNG đổi thành "8089:8080" (mở ra mạng LAN/wifi).
       AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
       AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-lakehouse-local-dev-only}
       AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "30"     # thấy DAG mới sau ~30 giây
@@ -435,6 +445,8 @@ services:
       # Luôn chạy docker compose từ thư mục dự án để ${PWD} đúng.
       HOST_PROJECT_DIR: ${PWD}
       PII_HMAC_KEY: ${PII_HMAC_KEY:-}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-admin}     # DAG chuyển tiếp cho container Spark
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-password}
     volumes:
       - ./airflow/dags:/opt/airflow/dags:ro
       - airflow-logs:/opt/airflow/logs
@@ -442,7 +454,7 @@ services:
     group_add:
       - "${DOCKER_GID:-999}"    # nhóm "docker" trên máy: cho Airflow quyền dùng docker.sock
     ports:
-      - "8089:8080"
+      - "127.0.0.1:8089:8080"
     depends_on:
       airflow-db:
         condition: service_healthy
@@ -481,7 +493,7 @@ services:
       - ./docker/superset/init.sh:/app/init.sh:ro
       - ./docker/superset/import_dashboards.py:/app/import_dashboards.py:ro
     ports:
-      - "8088:8088"
+      - "127.0.0.1:8088:8088"
     depends_on:
       trino:
         condition: service_healthy

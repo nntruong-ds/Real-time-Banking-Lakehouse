@@ -1,11 +1,42 @@
 # Real-time Banking Lakehouse & Fraud Scoring
 
+**English summary.** A local, fully containerised lakehouse for card transactions that runs both
+**batch** (history backfill) and **streaming** (real-time replay) on one 16 GB machine:
+**Kafka → Spark Structured Streaming → Apache Iceberg (Nessie catalog, S3 object store) → Trino**,
+with **dbt** marts and cross-layer reconciliation tests, **Airflow 3** orchestration and a
+**Superset** dashboard kept as code.
+
+- **Data:** the public Sparkov card-fraud dataset (~1.85M labelled transactions). 2019 → mid-2020 is
+  loaded by a batch job; the second half of 2020 is replayed through Kafka like a live payment feed.
+- **Batch and stream share the same code path** (one parser, one set of 10 validation rules, a DLQ
+  with reasons); a test proves both paths produce identical rows. Backfill is idempotent (`MERGE`).
+- **PII protection** between Bronze and Silver: card numbers become HMAC-SHA256 tokens, birth date
+  becomes age, home coordinates become a distance.
+- **Explainable fraud scoring:** per-card point-in-time features and a WoE scorecard learnt on the
+  training period only, then evaluated out-of-time on the last 6 months of 2020
+  (precision 0.71 · recall 0.71 · average precision 0.79). Every alert carries human-readable reasons; a quality gate keeps a
+  worse model from being published.
+- **Ops:** Iceberg compaction with before/after measurements, streaming latency p50/p95 measured
+  end-to-end, every image version pinned, every container memory-limited, one-command health check.
+
+Quick start (Ubuntu, Docker, 16 GB RAM — details below in Vietnamese, steps 0–10):
+
+```bash
+git clone https://github.com/nntruong-ds/Real-time-Banking-Lakehouse.git && cd Real-time-Banking-Lakehouse
+echo "PII_HMAC_KEY=$(openssl rand -hex 32)" > .env
+# put fraudTrain.csv and fraudTest.csv from kaggle.com/datasets/kartik2112/fraud-detection in datasets/sparkov/
+docker compose --profile realtime --profile jobs build && docker compose up -d
+docker compose --profile jobs run --rm spark-tools      # unit tests
+```
+
+---
+
 Lakehouse xử lý giao dịch thẻ ngân hàng — vừa **batch** (nạp lịch sử) vừa **streaming** (thời gian thực) — chạy hoàn toàn trên máy local bằng Docker:
 **Kafka → Spark Structured Streaming → Apache Iceberg (catalog Nessie, kho S3) → Trino**.
 
-> **Trạng thái: Giai đoạn 5 — Dashboard Superset dạng code.** Dữ liệu là dataset giao dịch thẻ công khai **Sparkov** (Kaggle, ~1,85 triệu giao dịch, có nhãn gian lận).
+> **Trạng thái: đã xong Giai đoạn 5 — Dashboard Superset dạng code.** Dữ liệu là dataset giao dịch thẻ công khai **Sparkov** (Kaggle, ~1,85 triệu giao dịch, có nhãn gian lận).
 > Lịch sử 2019 → 06/2020 nạp bằng job batch; nửa cuối 2020 được phát lại qua Kafka như hệ thống thanh toán đang chạy.
-> Tầng Gold tính đặc trưng theo thẻ, chấm điểm bằng **scorecard WoE** học trên lịch sử; trên 6 tháng cuối 2020 mà scorecard chưa từng thấy đạt **precision 0,62 · recall 0,62**.
+> Tầng Gold tính đặc trưng theo thẻ, chấm điểm bằng **scorecard WoE** học trên lịch sử; trên 6 tháng cuối 2020 mà scorecard chưa từng thấy đạt **precision 0,71 · recall 0,71** (Average Precision 0,79).
 > **dbt** dựng bảng báo cáo và chạy test đối soát giữa các tầng; **Airflow** lên lịch mọi job; job **bảo trì Iceberg** gộp file nhỏ và đo hiệu quả trước/sau.
 > **Superset** hiển thị dashboard (tiền gian lận chặn được, precision/recall/AUC, độ trễ streaming p50/p95, hàng đợi cảnh báo), dashboard lưu dạng YAML trong repo.
 
@@ -14,6 +45,31 @@ Hướng dẫn viết cho **Ubuntu 22.04 / 24.04**, máy **16 GB RAM**. Mọi l�
 ---
 
 ## Kiến trúc
+
+```mermaid
+flowchart LR
+    TRAIN[fraudTrain.csv<br/>2019 → 06/2020] -->|backfill<br/>batch, MERGE| BR
+    TEST[fraudTest.csv<br/>06 → 12/2020] -->|replay x3600| K[(Kafka)]
+    K -->|bronze-stream| BR[bronze.transactions_raw<br/>bản thô, có PII]
+    K -->|bản ghi lỗi| DLQ[bronze.dlq<br/>+ topic dlq_transactions]
+    K -->|silver-stream<br/>bỏ trùng · che PII| SV[silver.transactions]
+    TRAIN -.->|backfill| SV
+    SV -->|gold: đặc trưng theo thẻ<br/>scorecard WoE + cổng chất lượng| GD[gold.transaction_features<br/>gold.fraud_alerts<br/>gold.scorecard · model_metrics]
+    GD -->|dbt trên Trino<br/>test đối soát| MT[marts.*]
+    MT --> SS[Superset<br/>dashboard dạng YAML]
+    AF{{Airflow 3}} -.->|lên lịch| GD
+    AF -.-> MT
+    AF -.->|bảo trì hằng tuần| BR
+    subgraph Iceberg["Apache Iceberg · Nessie catalog · kho S3 RustFS"]
+        BR
+        DLQ
+        SV
+        GD
+        MT
+    end
+```
+
+<details><summary>Sơ đồ chi tiết (dạng chữ)</summary>
 
 ```
  fraudTrain.csv ─► [backfill] (batch, chạy 1 lần) ─────────────┬─► bronze.transactions_raw
@@ -37,6 +93,8 @@ Hướng dẫn viết cho **Ubuntu 22.04 / 24.04**, máy **16 GB RAM**. Mọi l�
 Bảng Iceberg:  metadata trong Nessie (lưu ở Postgres)  ·  file Parquet trên kho S3 (RustFS)
 Truy vấn:      Trino  (catalog "iceberg")
 ```
+
+</details>
 
 | Thành phần | Vai trò | Phiên bản |
 | --- | --- | --- |
@@ -87,26 +145,10 @@ Dữ liệu thật không có lỗi hay bản trùng, nên producer **cài thêm
 - **Test đối soát trong dbt**: Bronze (đếm theo `transaction_id`) = Silver = Gold, tổng tiền khớp tới từng xu, bảng cảnh báo khớp bảng đặc trưng; thêm **cổng chất lượng mô hình** (precision/recall trên TEST ≥ 0,5) — sửa code làm mô hình tệ đi thì pipeline báo đỏ.
 - **Bảo trì Iceberg: mỗi bảng một commit** (tắt `partial-progress`): metadata mà Nessie trả về chỉ chứa snapshot hiện tại, nên commit từng phần làm các commit sau không kiểm được lịch sử (`Cannot determine history`). Cũng vì vậy phải tắt luồng streaming khi bảo trì.
 - **Dashboard dạng code**: Superset chỉ đọc `marts.*`; mọi phép tính (p50/p95, tỷ lệ tiền chặn được...) nằm trong dbt, có test. Dashboard được export thành YAML trong `superset/` và nạp lại mỗi lần container khởi động — sửa trên giao diện xong thì `bash scripts/xuat_dashboard.sh` để lưu ngược về git.
-- **Độ trễ đầu-cuối đo trên dữ liệu thật**: `kafka_timestamp` (lúc producer gửi, ở Bronze) → `silver_time` (lúc mẻ streaming ghi Silver), lấy p50/p95 trên mọi giao dịch đi qua stream (`marts.fct_stream_latency`, `marts.kpi_summary`).
-- **Bảo trì Iceberg không dùng `expire_snapshots`/`remove_orphan_files`**: với Nessie, dọn snapshot và file thừa là việc của Nessie GC (biết file nào còn được branch/tag khác dùng). Job chỉ gộp file (`rewrite_data_files`) và manifest (`rewrite_manifests`).
-
----
-
-## Nâng cấp từ Giai đoạn 1 (bạn đang có bản cũ chạy được)
-
-Schema bảng đổi hoàn toàn, nên xóa dữ liệu cũ và chạy lại:
-
-```bash
-cd ~/realtime-banking-lakehouse4
-unzip -o ~/Downloads/realtime-banking-lakehouse.zip -d .        # đè code mới, GIỮ file .env
-cd realtime-banking-lakehouse
-ls datasets/sparkov                                               # phải thấy fraudTrain.csv, fraudTest.csv
-docker compose --profile realtime --profile jobs down -v --remove-orphans
-docker compose --profile realtime --profile jobs build producer  # chỉ producer cần build lại
-docker compose up -d
-```
-
-Sau đó làm tiếp từ **Bước 3** bên dưới.
+- **Độ trễ đầu-cuối đo trên dữ liệu thật**: `kafka_timestamp` (lúc producer gửi, ở Bronze) → `silver_time` (lúc mẻ streaming bắt đầu xử lý; chưa gồm vài giây ghi + commit của mẻ, xem log `xu ly ... giay`), lấy p50/p95 trên mọi giao dịch đi qua stream (`marts.fct_stream_latency`, `marts.kpi_summary`).
+- **Bảo trì Iceberg không dùng `expire_snapshots`/`remove_orphan_files`**: với Nessie, dọn snapshot và file thừa là việc của Nessie GC (biết file nào còn được branch/tag khác dùng). Job chỉ gộp file (`rewrite_data_files`) và manifest (`rewrite_manifests`). **Lưu ý: dự án CHƯA chạy Nessie GC** — file cũ sau mỗi lần gộp vẫn nằm trên kho S3 và dung lượng tăng dần; thêm job Nessie GC hằng tuần nằm trong kế hoạch tiếp theo.
+- **Cổng chất lượng ngay trong job gold**: precision/recall trên TEST dưới mức tối thiểu (mặc định 0,5, giống cổng của dbt) thì job **không ghi đè** các bảng gold — dashboard giữ kết quả của lần đạt gần nhất — nhưng vẫn ghi lần chạy đó vào `model_metrics` với `published = false` để biết vì sao bị chặn; `marts.kpi_summary` chỉ đọc lần đã xuất bản.
+- **Mọi cổng chỉ mở cho `127.0.0.1`**: Airflow giữ `docker.sock` (tương đương quyền root trên máy) và không yêu cầu đăng nhập, nên tuyệt đối không mở ra mạng LAN/wifi. Mật khẩu kho S3 và Postgres của Airflow đọc từ `.env` (để trống thì dùng mặc định cho máy cá nhân).
 
 ---
 
@@ -140,9 +182,8 @@ sudo apt install -y git unzip openssl
 ### Bước 1 — Code, khóa bí mật, dataset
 
 ```bash
-mkdir -p ~/realtime-banking-lakehouse4 && cd ~/realtime-banking-lakehouse4
-unzip -o ~/Downloads/realtime-banking-lakehouse.zip -d .
-cd realtime-banking-lakehouse
+git clone https://github.com/nntruong-ds/Real-time-Banking-Lakehouse.git
+cd Real-time-Banking-Lakehouse
 
 # Khóa bí mật để băm số thẻ — chỉ tạo MỘT lần, đừng xóa (đổi khóa là mọi card_token đổi theo)
 [ -f .env ] || echo "PII_HMAC_KEY=$(openssl rand -hex 32)" > .env
@@ -153,7 +194,9 @@ unzip -o ~/Downloads/archive.zip -d datasets/sparkov
 ls -lh datasets/sparkov
 ```
 
-**Kết quả đúng:** `.env` có dòng `PII_HMAC_KEY=` + 64 ký tự; `datasets/sparkov` có `fraudTrain.csv` (335M) và `fraudTest.csv` (144M). Cả `.env` và `datasets/` đều nằm trong `.gitignore`.
+**Kết quả đúng:** `.env` có dòng `PII_HMAC_KEY=` + 64 ký tự; `datasets/sparkov` có `fraudTrain.csv` (335M) và `fraudTest.csv` (144M). Cả `.env` và `datasets/` đều nằm trong `.gitignore`. Muốn đổi mật khẩu kho S3 / Airflow DB khỏi mặc định: thêm `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `AIRFLOW_DB_PASSWORD` vào `.env` **trước** khi bật lần đầu (xem `.env.example`).
+
+Đã có bản cũ chạy được và muốn lên bản mới: `git pull` trong thư mục dự án (giữ nguyên `.env` và `datasets/`), rồi `docker compose --profile realtime --profile jobs build`.
 
 ### Bước 2 — Build image và bật hạ tầng
 
@@ -173,7 +216,7 @@ docker compose ps -a
 docker compose --profile jobs run --rm spark-tools
 ```
 
-**Kết quả đúng:** dòng cuối `28 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
+**Kết quả đúng:** dòng cuối `32 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
 
 | File test | Kiểm tra gì |
 | --- | --- |
@@ -182,6 +225,8 @@ docker compose --profile jobs run --rm spark-tools
 | `test_pipeline.py` | Cả luồng streaming: mọi lỗi cài sẵn vào DLQ, Silver đủ giao dịch thật và hết bản trùng, không còn cột PII |
 | `test_backfill.py` | Đọc CSV (batch) cho kết quả **giống hệt** đường Kafka (stream); lọc theo tháng đúng |
 | `test_schema.py` | Cột ghi ra khớp đúng thứ tự và kiểu với `CREATE TABLE`, cho cả batch lẫn stream |
+| `test_gold.py` | Đặc trưng chỉ nhìn quá khứ, công thức WoE, precision/recall/AUC/Average Precision/precision@k, cổng chất lượng |
+| `test_streaming_progress.py` | Log tiến độ streaming in đủ độ trễ mẻ, Kafka còn dồn, bản ghi bị watermark loại |
 
 Test dùng dữ liệu mẫu tự sinh đúng định dạng Sparkov (`tests/sample_data.py`), không cần tải dataset.
 
@@ -290,7 +335,9 @@ Job chạy vài phút, in ra:
 1. Số giao dịch TRAIN / TEST và số vụ gian lận trong mỗi phần.
 2. Sức mạnh (IV) của từng đặc trưng — đặc trưng nào thực sự giúp phát hiện gian lận.
 3. Ngưỡng điểm chọn trên TRAIN, và **bảng đánh đổi precision ↔ recall trên TEST**.
-4. Kết quả cuối trên TEST: precision, recall, F1, ROC-AUC.
+4. Kết quả cuối trên TEST: precision, recall, F1, ROC-AUC, **Average Precision** (diện tích dưới đường precision-recall, hợp với dữ liệu gian lận rất lệch) và **precision@20/ngày** (nếu mỗi ngày người duyệt chỉ xem 20 cảnh báo điểm cao nhất, bao nhiêu % là gian lận thật).
+
+Nếu precision hoặc recall trên TEST dưới mức tối thiểu (`MIN_TEST_PRECISION`, `MIN_TEST_RECALL`, mặc định 0,5), job dừng với dòng `CONG CHAT LUONG ...` và **giữ nguyên** các bảng gold cũ.
 
 Rồi xem chi tiết bằng [`sql/check_gold.sql`](sql/check_gold.sql): kết quả lần chạy mới nhất (câu 2), đặc trưng mạnh nhất (câu 4), hàng đợi cảnh báo kèm lý do (câu 6), gian lận bị bỏ sót (câu 7).
 
@@ -299,7 +346,7 @@ Rồi xem chi tiết bằng [`sql/check_gold.sql`](sql/check_gold.sql): kết qu
 | `gold.transaction_features` | Mọi giao dịch: đặc trưng theo thẻ, điểm, có cảnh báo không, lý do |
 | `gold.scorecard` | Bảng điểm: (đặc trưng, ô) → số giao dịch, tỷ lệ gian lận, WoE, IV |
 | `gold.fraud_alerts` | Các giao dịch bị cảnh báo — hàng đợi cho người duyệt |
-| `gold.model_metrics` | Precision/recall/F1/AUC mỗi lần chạy (giữ lịch sử để so sánh) |
+| `gold.model_metrics` | Precision/recall/F1/ROC-AUC/Average Precision/precision@k mỗi lần chạy, kể cả lần bị cổng chất lượng chặn (giữ lịch sử để so sánh) |
 
 Chạy lại bao nhiêu lần cũng được: 3 bảng đầu được thay nguyên khối trong một commit Iceberg, `model_metrics` thêm dòng mới.
 
@@ -362,19 +409,6 @@ Dashboard nằm trong `superset/` dạng YAML. Sửa trên giao diện xong: `ba
 
 ---
 
-## Bước 11 — Đẩy lên GitHub
-
-```bash
-git add .
-git status            # KHÔNG được thấy .env hay datasets/
-git commit -m "Giai doan 5: dashboard Superset dang code, do do tre p50/p95"
-git push
-```
-
-Mỗi lần push, GitHub Actions tự chạy lint, unit test và kiểm tra `docker-compose.yml` (tab **Actions**).
-
----
-
 ## Vận hành hằng ngày
 
 | Muốn | Lệnh |
@@ -410,9 +444,9 @@ Code Spark và `spark-defaults.conf` được gắn thẳng từ máy vào conta
 | --- | --- |
 | `permission denied ... docker.sock` | `sudo usermod -aG docker $USER` rồi đăng xuất / đăng nhập lại |
 | `Cannot connect to the Docker daemon` | `sudo systemctl start docker` |
-| `silver-stream` hoặc `backfill` báo `Thieu PII_HMAC_KEY` | Thư mục hiện tại chưa có `.env` (thường do giải nén ra thư mục mới). Làm lại Bước 1, rồi `docker compose --profile realtime up -d --force-recreate silver-stream` |
+| `silver-stream` hoặc `backfill` báo `Thieu PII_HMAC_KEY` | Thư mục hiện tại chưa có `.env` (thường do clone ra thư mục mới). Làm lại Bước 1, rồi `docker compose --profile realtime up -d --force-recreate silver-stream` |
 | `producer` báo `Khong thay file /data/sparkov/fraudTest.csv` | Chưa giải nén dataset vào `datasets/sparkov/` (Bước 1) |
-| `silver-stream` báo `Invalid S3 URI ... file:/opt/spark/checkpoints` | Đang chạy code cũ (Silver đọc bảng Bronze). Giải nén bản mới rồi `docker compose --profile realtime up -d --force-recreate silver-stream` |
+| `silver-stream` báo `Invalid S3 URI ... file:/opt/spark/checkpoints` | Đang chạy code cũ (Silver đọc bảng Bronze). `git pull` rồi `docker compose --profile realtime up -d --force-recreate silver-stream` |
 | `No such service` khi `docker compose logs ...` | Service thuộc profile `realtime`: dùng `docker logs -f <tên>` |
 | Build lỗi ở `ADD https://repo1.maven.org/...` | Mạng chập chờn khi tải thư viện Java. Chạy lại lệnh build |
 | Container `Exited (137)` | Thiếu RAM: `docker stop producer`, đóng bớt ứng dụng, không chạy backfill cùng lúc với realtime |
@@ -420,6 +454,8 @@ Code Spark và `spark-defaults.conf` được gắn thẳng từ máy vào conta
 | Job streaming tràn heap mãi ở cùng một mẻ quá lớn | `bash scripts/go_me_ket.sh` (xóa kế hoạch của mẻ chưa hoàn thành; không mất, không trùng dữ liệu) |
 | Trino báo `server is still initializing` giữa chừng, `kiem_tra.sh` ra dấu `?` | Trino vừa bị tắt vì vượt RAM. Kiểm tra có file `docker/trino/jvm.config` (heap 2 GB) và `mem_limit: 3g`, rồi `docker compose up -d --force-recreate trino` |
 | `gold` báo `TRAIN khong co giao dich gian lan nao` | Chưa nạp lịch sử: chạy backfill (Bước 4) trước |
+| `gold` báo `CONG CHAT LUONG: precision ... < 0.5` | Thay đổi vừa rồi làm mô hình tệ đi trên TEST; bảng gold cũ được giữ nguyên. Xem `sql/check_gold.sql` câu 2 để so với lần trước |
+| Mở `http://<IP máy>:8088` từ máy khác không được | Cố ý: mọi cổng chỉ mở cho `127.0.0.1`. Dùng `ssh -L 8088:localhost:8088 <máy>` nếu thật sự cần |
 | `noi_airflow_co_san.sh` báo `docker-compose.override.yml da ton tai` | Dự án Airflow đã có file override của riêng nó: thêm tay các mục trong script (volumes, group_add, environment, env_file) vào file đó |
 | Airflow báo lỗi nạp DAG `HOST_PROJECT_DIR chua dat` | Airflow riêng: đã bật từ thư mục khác, `cd` vào thư mục dự án rồi `docker compose --profile airflow up -d --force-recreate airflow`. Airflow có sẵn: chạy lại `bash scripts/noi_airflow_co_san.sh` |
 | Task Airflow lỗi `Permission denied ... docker.sock` | Thiếu hoặc sai `DOCKER_GID` trong `.env`: `getent group docker \| cut -d: -f3`, sửa `.env`, rồi `--force-recreate airflow` |
@@ -436,9 +472,9 @@ Gặp lỗi khác: chạy `bash scripts/kiem_tra.sh` và gửi toàn bộ kết 
 ## Cấu trúc thư mục
 
 ```
-realtime-banking-lakehouse/
-├── docker-compose.yml              # Toàn bộ hệ thống; profile: (mặc định) / realtime / jobs
-├── .env.example                    # Mẫu .env (khóa HMAC) — .env thật không đưa lên GitHub
+Real-time-Banking-Lakehouse/
+├── docker-compose.yml              # Toàn bộ hệ thống; profile: (mặc định) / realtime / jobs / airflow / bi
+├── .env.example                    # Mẫu .env (khóa HMAC, mật khẩu) — .env thật không đưa lên GitHub
 ├── .github/workflows/ci.yml        # CI: lint, unit test, kiểm tra compose
 ├── datasets/sparkov/               # Dataset tải từ Kaggle (không đưa lên GitHub)
 ├── docker/
@@ -462,18 +498,21 @@ realtime-banking-lakehouse/
 │       ├── validation.py           # 10 luật nghiệp vụ
 │       ├── pii.py                  # HMAC, tuổi, khoảng cách
 │       ├── tables.py               # DDL các bảng, bỏ trùng, biến đổi sang Silver
-│       ├── gold.py                 # Đặc trưng theo thẻ, WoE, chấm điểm, precision/recall/AUC
-│       └── streaming.py            # Đọc Kafka, in tiến độ
-├── tests/                          # 29 unit test (1 cần Airflow) + dữ liệu mẫu tự sinh
+│       ├── gold.py                 # Đặc trưng theo thẻ, WoE, chấm điểm, precision/recall/AUC/AP
+│       └── streaming.py            # Đọc Kafka, in tiến độ (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ)
+├── tests/                          # 33 unit test (1 cần Airflow) + dữ liệu mẫu tự sinh
 ├── sql/                            # check_bronze / check_silver / check_gold / check_marts cho Trino
 └── scripts/
     ├── kiem_tra.sh                 # Kiểm tra sức khỏe toàn hệ thống bằng 1 lệnh
     ├── noi_airflow_co_san.sh       # Nối dự án vào Airflow có sẵn trên máy
     ├── go_me_ket.sh                # Gỡ mẻ streaming bị kẹt
+    ├── reset.sh                    # Xóa sạch dữ liệu, làm lại từ đầu (hỏi xác nhận)
     └── xuat_dashboard.sh           # Lưu dashboard Superset ngược về code
 ```
 
 ## Bản đồ cổng
+
+Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dưới đây là mặc định, đổi được trong `.env`.
 
 | Địa chỉ | Là gì |
 | --- | --- |
@@ -491,7 +530,9 @@ realtime-banking-lakehouse/
 - [x] **Giai đoạn 2** — Dữ liệu thật Sparkov: producer phát lại, batch backfill dùng chung code với stream, PII mở rộng
 - [x] **Giai đoạn 3** — Gold: đặc trưng theo thẻ, scorecard WoE có lý do; TEST: precision 0,62 · recall 0,62 · F1 0,62
 - [x] **Giai đoạn 4** — dbt (mart + test đối soát + cổng chất lượng), Airflow (gold → dbt hằng ngày, backfill theo tháng), bảo trì Iceberg đo trước/sau
-- [ ] **Giai đoạn 5** — Superset dashboard dạng code; độ trễ streaming p50/p95 đo thật *(đang làm)*
+- [x] **Giai đoạn 5** — Superset dashboard dạng code; độ trễ streaming p50/p95 đo thật
+- [x] **Giai đoạn 5.1** — Sửa sau review: thêm đặc trưng `spend_24h` (tổng tiền thẻ tiêu trong 24 giờ trước) — TEST precision 0,62 → 0,71, recall 0,62 → 0,71, AP 0,66 → 0,79 (lựa chọn kiểm lại trên tập validation tách từ TRAIN); cổng chỉ mở cho 127.0.0.1, mật khẩu vào `.env`, cổng chất lượng ngay trong job gold, Average Precision + precision@k, log streaming (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ), README cho người clone từ GitHub
+- [ ] **Giai đoạn 5.2** — DAG bảo trì tự dừng/bật stream an toàn, Nessie GC, scorecard dùng hồi quy logistic trên WoE và chọn ngưỡng trên tập validation, phiên bản hóa scorecard, `make demo` không cần Kaggle
 - [ ] **Giai đoạn 6** — CD (đẩy image lên GHCR), benchmark trước/sau bảo trì, hoàn thiện README
 
-> Mật khẩu `admin / password` chỉ dùng cho môi trường học tập trên máy cá nhân.
+> Mật khẩu mặc định `admin / password` chỉ dùng cho môi trường học tập trên máy cá nhân, và mọi cổng chỉ mở cho `127.0.0.1`. Đổi trong `.env` (xem `.env.example`).

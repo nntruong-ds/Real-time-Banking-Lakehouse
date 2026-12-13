@@ -38,4 +38,4 @@ sources:
       - name: fraud_alerts
         description: Giao dịch bị cảnh báo (điểm >= ngưỡng)
       - name: model_metrics
-        description: Precision/recall/AUC mỗi lần chạy job gold
+        description: Precision/recall/AUC/Average Precision mỗi lần chạy job gold (published = false là lần bị cổng chất lượng chặn)

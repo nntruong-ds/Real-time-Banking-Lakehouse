@@ -7,7 +7,8 @@ Spark job Gold — đặc trưng theo thẻ + chấm điểm gian lận (scoreca
     chia TRAIN (trước SPLIT_TIME) / TEST (từ SPLIT_TIME)
         │  train_scorecard(): học WoE trên TRAIN
         │  apply_scorecard(): điểm + lý do cho MỌI giao dịch
-        │  chọn ngưỡng trên TRAIN (F1 cao nhất), đo precision/recall/AUC trên TEST
+        │  chọn ngưỡng trên TRAIN (F1 cao nhất), đo precision/recall/AUC/AP trên TEST
+        │  CỔNG CHẤT LƯỢNG: TEST dưới ngưỡng tối thiểu -> KHÔNG ghi đè 3 bảng dưới, job báo lỗi
         ▼
     lakehouse.gold.transaction_features   mọi giao dịch: đặc trưng, điểm, lý do, có cảnh báo không
     lakehouse.gold.scorecard              bảng điểm: (đặc trưng, ô) -> WoE, IV
@@ -15,7 +16,9 @@ Spark job Gold — đặc trưng theo thẻ + chấm điểm gian lận (scoreca
     lakehouse.gold.model_metrics          kết quả đánh giá, MỖI lần chạy thêm dòng mới
 
 Chạy lại bao nhiêu lần cũng được: dữ liệu 3 bảng đầu được thay nguyên khối trong một commit
-(atomic), bảng model_metrics giữ lịch sử để so sánh các lần chạy.
+(atomic), bảng model_metrics giữ lịch sử để so sánh các lần chạy — kể cả lần bị cổng chất lượng
+chặn (published = false, để biết vì sao); dashboard (marts.kpi_summary) đọc lần published gần nhất,
+khớp với dữ liệu đang nằm trong 3 bảng gold.
 
 Chạy:   docker compose --profile jobs run --rm gold
 """
@@ -31,8 +34,9 @@ from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
 from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURES, add_bins, apply_scorecard,
-                         card_features, choose_threshold, evaluate, information_values,
-                         roc_auc, thresholds_for_rates, train_scorecard, with_split)
+                         average_precision, card_features, choose_threshold, evaluate,
+                         information_values, precision_at_k_daily, roc_auc,
+                         thresholds_for_rates, train_scorecard, with_split)
 from common.tables import SILVER_TABLE
 
 GOLD_NS = "lakehouse.gold"
@@ -43,6 +47,11 @@ METRICS_TABLE = f"{GOLD_NS}.model_metrics"
 
 # Ranh giới giữa fraudTrain.csv (kết thúc 21/06/2020 12:13) và fraudTest.csv (bắt đầu 12:14)
 SPLIT_TIME = os.getenv("SPLIT_TIME", "2020-06-21 12:14:00")
+# Cổng chất lượng: cùng mức với dbt_project.yml -> vars (min_precision, min_recall)
+MIN_TEST_PRECISION = float(os.getenv("MIN_TEST_PRECISION", "0.5"))
+MIN_TEST_RECALL = float(os.getenv("MIN_TEST_RECALL", "0.5"))
+# Số cảnh báo người duyệt xem được mỗi ngày (cho precision@k)
+REVIEW_PER_DAY = int(os.getenv("REVIEW_PER_DAY", "20"))
 
 METRICS_SCHEMA = T.StructType([
     T.StructField("run_id", T.StringType()),
@@ -61,6 +70,10 @@ METRICS_SCHEMA = T.StructType([
     T.StructField("f1", T.DoubleType()),
     T.StructField("roc_auc", T.DoubleType()),
     T.StructField("is_chosen", T.BooleanType()),
+    T.StructField("average_precision", T.DoubleType()),
+    T.StructField("precision_at_k", T.DoubleType()),
+    T.StructField("k_per_day", T.IntegerType()),
+    T.StructField("published", T.BooleanType()),
 ])
 
 CREATE_METRICS = f"""
@@ -68,9 +81,13 @@ CREATE TABLE IF NOT EXISTS {METRICS_TABLE} (
     run_id STRING, run_time TIMESTAMP, split STRING, target_alert_rate DOUBLE,
     threshold DOUBLE, n BIGINT, alerts BIGINT, alert_rate DOUBLE,
     tp BIGINT, fp BIGINT, fn BIGINT, precision DOUBLE, recall DOUBLE, f1 DOUBLE,
-    roc_auc DOUBLE, is_chosen BOOLEAN
+    roc_auc DOUBLE, is_chosen BOOLEAN,
+    average_precision DOUBLE, precision_at_k DOUBLE, k_per_day INT, published BOOLEAN
 ) USING iceberg
 """
+# Cột thêm sau khi bảng đã có (bảng tạo từ phiên bản trước): tự ALTER TABLE, không mất lịch sử
+METRICS_ADDED_COLS = [("average_precision", "DOUBLE"), ("precision_at_k", "DOUBLE"),
+                      ("k_per_day", "INT"), ("published", "BOOLEAN")]
 
 
 def log(msg: str) -> None:
@@ -92,6 +109,26 @@ def replace_table(spark, df, table: str, partition_by_month: bool = True) -> Non
     if partition_by_month:
         w = w.partitionedBy(F.months("event_time"))
     w.create()
+
+
+def ensure_metrics_table(spark) -> None:
+    spark.sql(CREATE_METRICS)
+    have = set(spark.table(METRICS_TABLE).columns)
+    missing = [f"{c} {t}" for c, t in METRICS_ADDED_COLS if c not in have]
+    if missing:
+        spark.sql(f"ALTER TABLE {METRICS_TABLE} ADD COLUMNS ({', '.join(missing)})")
+
+
+def quality_gate(test_chosen) -> list:
+    """Các lý do KHÔNG được xuất bản kết quả (rỗng = đạt). Chưa có TEST thì không chặn."""
+    if not test_chosen:
+        return []
+    fails = []
+    if test_chosen["precision"] < MIN_TEST_PRECISION:
+        fails.append(f"precision {test_chosen['precision']:.3f} < {MIN_TEST_PRECISION}")
+    if test_chosen["recall"] < MIN_TEST_RECALL:
+        fails.append(f"recall {test_chosen['recall']:.3f} < {MIN_TEST_RECALL}")
+    return fails
 
 
 def main():
@@ -131,6 +168,8 @@ def main():
     thresholds = thresholds_for_rates(scored.where("split = 'train'"), ALERT_RATES)
     metrics = evaluate(scored, thresholds)
     aucs = roc_auc(scored)
+    aps = average_precision(scored)
+    p_at_k = precision_at_k_daily(scored, REVIEW_PER_DAY)
     chosen = choose_threshold(metrics)
     threshold, chosen_rate = chosen["threshold"], chosen["target_alert_rate"]
     log(f"Nguong chon tren TRAIN (F1 cao nhat): score >= {threshold:.3f} "
@@ -146,7 +185,29 @@ def main():
     test_chosen = next((m for m in metrics
                         if m["split"] == "test" and m["target_alert_rate"] == chosen_rate), None)
 
-    # 4. Ghi bảng Gold -----------------------------------------------------------
+    # 4. Cổng chất lượng: không đạt thì chỉ ghi lịch sử, giữ nguyên bảng gold cũ ------
+    def record_metrics(published: bool) -> None:
+        ensure_metrics_table(spark)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        rows = [(run_id, now, m["split"], m["target_alert_rate"], m["threshold"], m["n"],
+                 m["alerts"], m["alert_rate"], m["tp"], m["fp"], m["fn"], m["precision"],
+                 m["recall"], m["f1"], aucs.get(m["split"]),
+                 m["target_alert_rate"] == chosen_rate,
+                 aps.get(m["split"]), p_at_k.get(m["split"]), REVIEW_PER_DAY, published)
+                for m in metrics]
+        spark.createDataFrame(rows, METRICS_SCHEMA).writeTo(METRICS_TABLE).append()
+
+    fails = quality_gate(test_chosen)
+    if fails:
+        record_metrics(published=False)
+        scored.unpersist()
+        binned.unpersist()
+        spark.stop()
+        raise SystemExit(f"[gold] CONG CHAT LUONG: {'; '.join(fails)} tren TEST -> GIU NGUYEN "
+                         f"cac bang gold cu, khong ghi de (run_id {run_id[:8]} van ghi vao "
+                         f"{METRICS_TABLE}).")
+
+    # 5. Ghi bảng Gold -----------------------------------------------------------
     final = scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
     keep = (["transaction_id", "card_token", "card_last4", "merchant", "category", "amount",
              "age", "distance_km", "event_time", "is_fraud", "ingest_source", "split"]
@@ -157,16 +218,9 @@ def main():
         "amount", "score", "reasons", "is_fraud", "split"), ALERTS_TABLE)
     replace_table(spark, spark.createDataFrame(scorecard_rows), SCORECARD_TABLE,
                   partition_by_month=False)
+    record_metrics(published=True)
 
-    spark.sql(CREATE_METRICS)
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    rows = [(run_id, now, m["split"], m["target_alert_rate"], m["threshold"], m["n"],
-             m["alerts"], m["alert_rate"], m["tp"], m["fp"], m["fn"], m["precision"],
-             m["recall"], m["f1"], aucs.get(m["split"]), m["target_alert_rate"] == chosen_rate)
-            for m in metrics]
-    spark.createDataFrame(rows, METRICS_SCHEMA).writeTo(METRICS_TABLE).append()
-
-    # 5. Tóm tắt -----------------------------------------------------------------
+    # 6. Tóm tắt -----------------------------------------------------------------
     log("=" * 64)
     if test_chosen:
         auc = aucs.get("test")
@@ -179,6 +233,10 @@ def main():
             f" / {test_chosen['tp'] + test_chosen['fn']:,} vu gian lan")
         log(f"   F1 {test_chosen['f1']:.3f} | ROC-AUC {auc:.3f}" if auc is not None
             else f"   F1 {test_chosen['f1']:.3f}")
+        if aps.get("test") is not None:
+            log(f"   Average Precision {aps['test']:.3f} | precision@{REVIEW_PER_DAY}/ngay "
+                f"{p_at_k.get('test', 0):.3f} "
+                f"(duyet {REVIEW_PER_DAY} canh bao diem cao nhat moi ngay)")
     else:
         log("Chua co du lieu TEST (producer chua phat fraudTest?) -> chi co ket qua TRAIN.")
     log(f"Da ghi {FEATURES_TABLE}, {ALERTS_TABLE}, {SCORECARD_TABLE}, {METRICS_TABLE} "

@@ -100,7 +100,7 @@ Xoa sach lam lai tu dau:           bash scripts/reset.sh
 
 Giao dien web:
   Nessie   http://localhost:19120
-  Kho S3   http://localhost:9001   (admin / password)
+  Kho S3   http://localhost:9001   (S3_ACCESS_KEY / S3_SECRET_KEY trong .env, mac dinh admin / password)
   Trino    http://localhost:8085
   Spark    http://localhost:4040 (Bronze), http://localhost:4041 (Silver)
 EOF

@@ -187,5 +187,6 @@ def to_silver(df: DataFrame, key: bytes) -> DataFrame:
         "is_fraud",
         "ingest_source",
         "ingest_time",
+        # Cố định cho cả mẻ = lúc mẻ bắt đầu chạy (chưa gồm thời gian ghi + commit)
         F.current_timestamp().alias("silver_time"),
     )
