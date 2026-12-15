@@ -71,7 +71,7 @@ def test_reasons_only_positive_and_labelled():
 
 def test_gold_job_scores_with_ebm_udf(spark):
     """Đường job gold dùng khi EBM là champion: UDF Spark cho đúng điểm + lý do như EbmModel."""
-    from gold_scoring import EBM_INPUTS, score_with_ebm
+    from common.champion import EBM_INPUTS, score_with_ebm
     base = {c: None for c in EBM_INPUTS}
     rows = [dict(base, amount=800.0, category="shopping_net", hour_of_day=23),
             dict(base, amount=50.0, category="grocery_pos", hour_of_day=3)]

@@ -4,6 +4,8 @@ Cùng định nghĩa với spark_jobs/common/gold.py: Average Precision coi các
 một mức (giống sklearn), ngưỡng = phân vị điểm TRAIN ở một tỷ lệ cảnh báo cho trước.
 """
 
+import math
+
 
 def average_precision(scores: list, labels: list) -> float:
     pairs = sorted(zip(scores, labels), key=lambda x: -x[0])
@@ -112,3 +114,64 @@ def bootstrap_ap_ci(cards: list, scores: list, labels: list, n_boot: int = 200,
     lo = aps[int((1 - level) / 2 * len(aps))]
     hi = aps[min(len(aps) - 1, int((1 + level) / 2 * len(aps)))]
     return lo, hi
+
+
+def sigmoid(x: float) -> float:
+    return 1.0 / (1.0 + math.exp(-x)) if x >= 0 else math.exp(x) / (1.0 + math.exp(x))
+
+
+def fit_platt(scores: list, labels: list, iters: int = 50) -> tuple:
+    """Platt scaling: P(gian lận) = sigmoid(a * điểm + b), học (a, b) bằng Newton trên tập
+    VALIDATION. Điểm của mô hình xếp hạng tốt nhưng chưa chắc là xác suất đúng (EBM học trên dữ
+    liệu đã lấy mẫu lại, scorecard là tổng điểm) — cần hiệu chỉnh trước khi đọc như
+    "x% khả năng"."""
+    a, b = 1.0, 0.0
+    for _ in range(iters):
+        ga = gb = haa = hab = hbb = 0.0
+        for s, y in zip(scores, labels):
+            p = sigmoid(a * s + b)
+            r, w = y - p, p * (1 - p)
+            ga += r * s
+            gb += r
+            haa += w * s * s
+            hab += w * s
+            hbb += w
+        det = haa * hbb - hab * hab
+        if det <= 1e-12:
+            break
+        da = (hbb * ga - hab * gb) / det
+        db = (haa * gb - hab * ga) / det
+        a, b = a + da, b + db
+        if abs(da) + abs(db) < 1e-10:
+            break
+    return a, b
+
+
+def brier(probs: list, labels: list) -> float:
+    """Sai số bình phương trung bình giữa xác suất dự đoán và nhãn (càng nhỏ càng tốt)."""
+    return sum((p - y) ** 2 for p, y in zip(probs, labels)) / len(labels)
+
+
+CALIB_EDGES = (0.01, 0.05, 0.2, 0.5, 0.8)
+
+
+def calibration_table(probs: list, labels: list, edges: tuple = CALIB_EDGES) -> list:
+    """[(khoảng, số giao dịch, xác suất dự đoán trung bình, tỷ lệ gian lận thật)] — cùng khoảng
+    mà hai cột cuối gần nhau là hiệu chỉnh tốt. Ô theo ngưỡng cố định vì gian lận rất hiếm."""
+    bounds = [0.0, *edges, 1.0 + 1e-12]
+    rows = []
+    for lo, hi in zip(bounds, bounds[1:]):
+        idx = [i for i, p in enumerate(probs) if lo <= p < hi]
+        if idx:
+            rows.append((f"{lo:g}-{min(hi, 1.0):g}", len(idx),
+                         sum(probs[i] for i in idx) / len(idx),
+                         sum(labels[i] for i in idx) / len(idx)))
+    return rows
+
+
+def ece(probs: list, labels: list, edges: tuple = CALIB_EDGES) -> float:
+    """Expected Calibration Error: chênh lệch |dự đoán − thật| trung bình theo khoảng, có trọng số
+    số giao dịch."""
+    n = len(labels)
+    return sum(cnt / n * abs(pred - real) for _, cnt, pred, real in
+               calibration_table(probs, labels, edges))

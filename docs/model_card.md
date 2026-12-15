@@ -152,6 +152,12 @@ The challenger job promotes the EBM to champion only if all four hold:
 3. Backtest AP above the scorecard in ≥ 5 of 6 months — **6 of 6**.
 4. Mean backtest AP gain ≥ 0.02 — **+0.105**.
 
+Once an EBM is champion, a retrained candidate is compared with **that champion** on the same
+backtest months and only needs to be non-inferior (wins ≥ 3 of 6 months, mean AP loss ≤ 0.005), so
+a model refreshed on newer data can replace an equally good older one; the old champion row is
+marked `retired`. The rule lives in [`ml/promotion.py`](../ml/promotion.py) with unit tests for
+every branch.
+
 ## EBM in production (TEST, out-of-time, gold job scoring in Spark)
 
 The EBM used in production was trained on data before 2020-04-21; its threshold was chosen on the
@@ -181,6 +187,38 @@ Example reason codes: `amount=923-941`, `amount_sum_24h=4,706-5,197`, `txn_count
 The EBM keeps its precision through December (the scorecard drops to 0.54) and its false-positive
 rates are about 20× lower than the scorecard's in every age group; the gap between groups remains
 (25–44 vs 65+ about 2.5×) and recall is lowest for customers aged 25–44.
+
+## Calibration (DS-3)
+
+Scores rank well but are not probabilities by construction, so the challenger fits Platt scaling
+(`P = sigmoid(a · score + b)`) on the validation window and stores `a`, `b` in the model registry;
+the gold and streaming jobs write a calibrated `fraud_probability` next to every score
+(a = 0.944, b = −0.463).
+
+| Predicted probability (TEST) | Transactions | Mean predicted | Observed fraud rate |
+| --- | --- | --- | --- |
+| 0 – 0.01 | 550,147 | 0.000 | 0.000 |
+| 0.01 – 0.05 | 2,310 | 0.022 | 0.019 |
+| 0.05 – 0.2 | 890 | 0.099 | 0.090 |
+| 0.2 – 0.5 | 359 | 0.325 | 0.348 |
+| 0.5 – 0.8 | 261 | 0.654 | 0.559 |
+| 0.8 – 1 | 1,752 | 0.978 | 0.973 |
+
+Expected calibration error 0.0003 → 0.0001, Brier score 0.00065 → 0.00062. The EBM was already
+close to calibrated because its training sample is re-weighted; the remaining gap is a slight
+over-estimate in the 0.5–0.8 band.
+
+## Real-time scoring (DS-3)
+
+When a champion EBM exists, the combined streaming job (`--profile realtime1`) scores every new
+transaction in each micro-batch: it recomputes the per-card features with the **same**
+`card_features` function as the batch job on the card's last 31 days of Silver history, scores them
+with the **same** lookup tables, and writes `gold.realtime_scores` (score, probability, alert flag,
+reasons, Kafka timestamp, scoring time).
+
+Parity test on 20,000 real TEST transactions replayed through Kafka: **20,000 / 20,000 identical
+scores** (max difference 0), identical alert flags and reason codes as the batch gold job.
+Kafka-to-score latency p50 16.8 s, p95 32.6 s, dominated by the 15 s micro-batch trigger.
 
 ## Threshold and cost
 
@@ -218,5 +256,8 @@ depends on analyst capacity, so the default stays F1.
   Done in DS-2: the EBM is exported to lookup tables and scored in Spark with reason codes.
 - The production EBM was trained on data up to 2020-04-21 (the validation window is held out to
   choose its threshold); the weekly `lakehouse_model_review` DAG retrains and re-evaluates it.
-- Promotion compares the EBM against the scorecard backtest; a future EBM candidate is compared
-  against the same baseline, not yet against the current EBM champion.
+- ~~Promotion compares the EBM against the scorecard backtest; a future EBM candidate is compared
+  against the same baseline, not yet against the current EBM champion.~~ Done in DS-3: once an EBM
+  is champion, candidates must be non-inferior to it.
+- The challenger can pick the EBM threshold by expected cost (`THRESHOLD_RULE=cost`); the default
+  stays F1 for the reasons in *Threshold and cost*.

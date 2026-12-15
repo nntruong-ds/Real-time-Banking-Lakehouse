@@ -44,7 +44,7 @@ from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURE_NAMES, FEATURES, PSI
                          card_level_metrics, precision_at_k_ceiling, precision_at_k_daily,
                          roc_auc, scorecard_with_weights, thresholds_for_rates,
                          train_scorecard, with_split, woe_columns)
-from common.ebm_scoring import EbmModel
+from common.champion import load_champion, score_with_ebm, with_probability
 from common.tables import SILVER_TABLE
 from common.versioning import create_tag, prune_tags, tag_name
 
@@ -54,10 +54,6 @@ SCORECARD_TABLE = f"{GOLD_NS}.scorecard"
 ALERTS_TABLE = f"{GOLD_NS}.fraud_alerts"
 METRICS_TABLE = f"{GOLD_NS}.model_metrics"
 DRIFT_TABLE = f"{GOLD_NS}.feature_drift"
-REGISTRY_TABLE = f"{GOLD_NS}.model_registry"
-# Đặc trưng thô mà EBM dùng (xem ml/challenger_ebm.py FEATURES); đều có sẵn sau card_features()
-EBM_INPUTS = ["amount", "category", "hour_of_day", "distance_km", "txn_count_1h", "txn_count_24h",
-              "amount_sum_24h", "card_avg_amount_30d", "amount_ratio_30d", "secs_since_prev"]
 CARD_COLS = ["card_recall", "frauds_before_alert_median", "fraud_amount_lost_pct"]
 SCORECARD_COLS = ["feature", "bin", "n_total", "n_fraud", "fraud_rate", "woe", "iv",
                   "weight", "points", "run_id"]
@@ -210,33 +206,6 @@ def publish_tag(run_time: datetime, run_id: str):
     return name
 
 
-def load_champion(spark):
-    """Dòng mới nhất có status = 'champion' trong gold.model_registry (EBM đã qua luật thăng hạng
-    của ml/challenger_ebm.py), hoặc None -> dùng scorecard."""
-    if not spark.catalog.tableExists(REGISTRY_TABLE):
-        return None
-    return (spark.table(REGISTRY_TABLE).where("status = 'champion'")
-            .orderBy(F.desc("created_at")).first())
-
-
-def score_with_ebm(df, model_json: str):
-    """Thay cột score / reasons bằng điểm EBM chấm từ bảng tra (Python thuần, không cần numpy).
-    Python UDF chậm hơn biểu thức Spark nhưng chỉ một lần quét (~1-2 phút cho 1,85 triệu dòng)."""
-    model = EbmModel.from_json(model_json)
-    out = T.StructType([T.StructField("score", T.DoubleType()),
-                        T.StructField("reasons", T.ArrayType(T.StringType()))])
-
-    @F.udf(out)
-    def ebm(row):
-        score, reasons = model.score_and_reasons(row.asDict())
-        return score, reasons
-
-    return (df.withColumn("_ebm", ebm(F.struct(*EBM_INPUTS)))
-            .withColumn("score", F.col("_ebm.score"))
-            .withColumn("reasons", F.col("_ebm.reasons"))
-            .drop("_ebm"))
-
-
 def learn(df) -> tuple:
     """WoE + trọng số đặc trưng học trên df. Trả về (dòng scorecard, {đặc trưng: trọng số})."""
     rows = train_scorecard(df).collect()
@@ -337,8 +306,14 @@ def main():
         in_valid = (F.col("split") == "train") & (F.col("event_time") >= F.to_timestamp(
             F.lit(VALID_START)))
         scored = (score_with_ebm(scored, champ_model["model_json"])
-                  .withColumn("split", F.when(in_valid, "valid").otherwise(F.col("split")))
-                  .persist(StorageLevel.DISK_ONLY))
+                  .withColumn("split", F.when(in_valid, "valid").otherwise(F.col("split"))))
+        calib = champ_model.asDict()
+        if calib.get("calib_a") is not None:
+            # Xác suất gian lận đã hiệu chỉnh (Platt, học trên VALIDATION trong challenger)
+            log(f"Xac suat gian lan = sigmoid({calib['calib_a']:.3f} * diem "
+                f"{calib['calib_b']:+.3f}) (ECE tren TEST {calib.get('test_ece_raw', 0):.4f} -> "
+                f"{calib.get('test_ece_calibrated', 0):.4f})")
+        scored = with_probability(scored, champ_model).persist(StorageLevel.DISK_ONLY)
         chosen_rate, threshold = champ_model["alert_rate"], champ_model["threshold"]
         grid = thresholds_for_rates(scored.where("split = 'train'"), ALERT_RATES)
         all_m = evaluate(scored, [(r, t) for r, t in grid if r != chosen_rate]
@@ -367,6 +342,8 @@ def main():
     gate_row = next((m for m in metrics_v if m["target_alert_rate"] == chosen_rate), chosen)
 
     # Đo theo THẺ ở ngưỡng đã chọn (train / test của mô hình cuối)
+    if "fraud_probability" not in scored.columns:              # scorecard: chưa hiệu chỉnh
+        scored = scored.withColumn("fraud_probability", F.lit(None).cast("double"))
     final = (scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
              .withColumn("run_id", F.lit(run_id))       # điểm này do lần chạy / mô hình nào
              .withColumn("model_type", F.lit(model_type)))
@@ -409,11 +386,13 @@ def main():
     # 6. Ghi bảng Gold -----------------------------------------------------------
     keep = (["transaction_id", "card_token", "card_last4", "merchant", "category", "amount",
              "age", "distance_km", "event_time", "is_fraud", "ingest_source", "split"]
-            + FEATURE_COLS + ["score", "is_alert", "reasons", "run_id", "model_type"])
+            + FEATURE_COLS + ["score", "fraud_probability", "is_alert", "reasons", "run_id",
+                              "model_type"])
     replace_table(spark, final.select(*keep), FEATURES_TABLE)
     replace_table(spark, final.where("is_alert").select(
         "transaction_id", "card_token", "card_last4", "event_time", "merchant", "category",
-        "amount", "score", "reasons", "is_fraud", "split", "run_id", "model_type"), ALERTS_TABLE)
+        "amount", "score", "fraud_probability", "reasons", "is_fraud", "split", "run_id",
+        "model_type"), ALERTS_TABLE)
     # Drift: phân phối dữ liệu mới (TEST, từng tháng) còn giống dữ liệu đã học (TRAIN) không?
     deciles = scored.where("split = 'train'").approxQuantile(
         "score", [i / 10 for i in range(1, 10)], 1e-3)

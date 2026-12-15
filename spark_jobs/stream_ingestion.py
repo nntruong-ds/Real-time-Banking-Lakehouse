@@ -17,15 +17,28 @@ partition / file liên quan; MERGE chỉ có nhánh INSERT nên không ghi lại
 Silver bỏ trùng bằng MERGE thay cho state + watermark: không còn giữ state trong bộ nhớ và không
 rơi bản ghi đến trễ hơn watermark. Kafka DLQ vẫn at-least-once như trước.
 
+CHẤM ĐIỂM REALTIME (DS-3): nếu gold.model_registry có champion EBM, mỗi mẻ còn tính đặc trưng
+theo thẻ cho các giao dịch mới — bằng ĐÚNG hàm card_features của job batch, trên lịch sử Silver
+REALTIME_LOOKBACK_DAYS ngày của các thẻ có trong mẻ — chấm điểm bằng ĐÚNG bảng tra mà job gold
+dùng, rồi MERGE vào lakehouse.gold.realtime_scores (điểm, xác suất, cảnh báo, lý do, độ trễ từ
+lúc vào Kafka). Cùng hàm, cùng mô hình -> điểm realtime khớp điểm batch (kiểm tra: README).
+Không có champion EBM -> bỏ qua bước này.
+
 Chạy: service "stream" (container lakehouse-stream, profile realtime1) — CHỌN MỘT trong hai:
     docker compose --profile realtime up -d     # 2 job: bronze-stream + silver-stream
     docker compose --profile realtime1 up -d    # 1 job gộp (file này)
 """
 
+import os
+import time
+from datetime import timedelta
+
 from pyspark import StorageLevel
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+from common.champion import load_champion, score_with_ebm, with_probability
+from common.gold import card_features
 from common.pii import load_key
 from common.streaming import (DLQ_TOPIC, KAFKA_BOOTSTRAP, SOURCE_TOPIC, TRIGGER, checkpoint,
                               read_validated_kafka, run_until_stopped)
@@ -33,6 +46,60 @@ from common.tables import (BRONZE_TABLE, DLQ_TABLE, SILVER_TABLE, create_tables,
                            invalid_rows, to_silver, valid_rows)
 
 OFFSET_KEY = ["kafka_partition", "kafka_offset"]
+REALTIME_TABLE = "lakehouse.gold.realtime_scores"
+# Lịch sử cần cho đặc trưng dài nhất (trung bình 30 ngày của thẻ) + 1 ngày dự phòng
+LOOKBACK_DAYS = int(os.getenv("REALTIME_LOOKBACK_DAYS", "31"))
+CHAMPION_REFRESH_SECS = int(os.getenv("CHAMPION_REFRESH_SECS", "300"))
+
+CREATE_REALTIME = f"""
+CREATE TABLE IF NOT EXISTS {REALTIME_TABLE} (
+    transaction_id    STRING,
+    card_token        STRING,
+    event_time        TIMESTAMP,
+    category          STRING,
+    amount            DOUBLE,
+    score             DOUBLE,
+    fraud_probability DOUBLE,
+    is_alert          BOOLEAN,
+    reasons           ARRAY<STRING>,
+    model_id          STRING,
+    kafka_timestamp   TIMESTAMP  COMMENT 'Lúc producer gửi vào Kafka',
+    scored_time       TIMESTAMP  COMMENT 'Lúc mẻ streaming chấm điểm xong (bắt đầu MERGE)'
+)
+USING iceberg
+PARTITIONED BY (months(event_time))
+"""
+_champion = {"row": None, "loaded": 0.0}
+
+
+def current_champion(spark):
+    """Champion EBM, đọc lại model_registry tối đa mỗi CHAMPION_REFRESH_SECS giây (mô hình mới
+    được thăng hạng sẽ được dùng trong vài phút, không cần khởi động lại job)."""
+    if time.time() - _champion["loaded"] > CHAMPION_REFRESH_SECS:
+        _champion["row"], _champion["loaded"] = load_champion(spark), time.time()
+    return _champion["row"]
+
+
+def score_realtime(spark, bronze, silver, lo, hi, champion) -> int:
+    """Chấm điểm các giao dịch của mẻ bằng champion EBM, MERGE vào gold.realtime_scores."""
+    ids = silver.select("transaction_id", "card_token")
+    cards = ids.select("card_token").distinct()
+    history = (spark.table(SILVER_TABLE)
+               .where((F.col("event_time") >= F.lit(lo - timedelta(days=LOOKBACK_DAYS)))
+                      & (F.col("event_time") <= F.lit(hi)))
+               .join(F.broadcast(cards), "card_token"))
+    sent = bronze.groupBy("transaction_id").agg(F.min("kafka_timestamp").alias("kafka_timestamp"))
+    feats = card_features(history).join(ids.select("transaction_id"), "transaction_id")
+    scored = with_probability(score_with_ebm(feats, champion["model_json"]), champion)
+    out = (scored.join(sent, "transaction_id", "left")
+           .select("transaction_id", "card_token", "event_time", "category", "amount", "score",
+                   "fraud_probability",
+                   (F.col("score") >= F.lit(champion["threshold"])).alias("is_alert"),
+                   "reasons", F.lit(champion["model_id"]).alias("model_id"), "kafka_timestamp",
+                   F.current_timestamp().alias("scored_time")))
+    out.createOrReplaceTempView("batch_scores")
+    spark.sql(merge_sql(REALTIME_TABLE, "batch_scores", ["transaction_id"], "event_time", lo, hi))
+    return ids.count()
 
 
 def prepare_batch(validated: DataFrame, key: bytes) -> tuple:
@@ -78,6 +145,9 @@ def make_batch_writer(key: bytes):
                 silver.createOrReplaceTempView("batch_silver")
                 spark.sql(merge_sql(SILVER_TABLE, "batch_silver", ["transaction_id"],
                                     "event_time", bounds["lo"], bounds["hi"]))
+                champion = current_champion(spark)
+                if champion is not None:
+                    score_realtime(spark, bronze, silver, bounds["lo"], bounds["hi"], champion)
             if dlq.limit(1).count():
                 dlq.createOrReplaceTempView("batch_dlq")
                 spark.sql(merge_sql(DLQ_TABLE, "batch_dlq", OFFSET_KEY))
@@ -95,7 +165,13 @@ def main():
     spark = SparkSession.builder.appName("stream_ingestion").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     create_tables(spark)
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS lakehouse.gold")
+    spark.sql(CREATE_REALTIME)
     print(f"[stream] Bang {BRONZE_TABLE}, {DLQ_TABLE}, {SILVER_TABLE} da san sang", flush=True)
+    champion = current_champion(spark)
+    print("[stream] Cham diem realtime: " + (
+        f"champion EBM {champion['model_id'][:8]}, nguong {champion['threshold']:.3f}"
+        if champion is not None else "chua co champion EBM -> bo qua"), flush=True)
 
     query = (read_validated_kafka(spark).writeStream
              .foreachBatch(make_batch_writer(key))

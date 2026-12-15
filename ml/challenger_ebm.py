@@ -22,6 +22,11 @@ cùng TEST, theo một quy trình CÔNG BẰNG đặt trước:
           2. VALIDATION ở ngưỡng riêng qua cổng chất lượng (precision, recall >= 0,5)
           3. backtest: AP của EBM > scorecard ở >= 5/6 tháng
           4. backtest: AP trung bình hơn scorecard >= 0,02
+      Nếu ĐÃ có champion EBM: ứng viên mới (học lại) chỉ cần KHÔNG TỆ HƠN champion đó trên cùng
+      các tháng backtest (AP trung bình >= champion − 0,005, thắng >= 3/6 tháng); champion cũ
+      chuyển sang 'retired'.
+    + calibration (Platt trên VALIDATION): điểm -> xác suất gian lận đáng tin; Brier / ECE trên
+      TEST trước và sau hiệu chỉnh; hệ số lưu trong model_registry để job gold ghi xác suất.
       đạt cả 4 -> lakehouse.gold.model_registry status = 'champion' (job gold dùng EBM từ lần
       chạy sau); không -> 'candidate' kèm lý do.
     lakehouse.gold.challenger_terms     mức quan trọng từng thành phần của EBM (kể cả tương tác)
@@ -54,8 +59,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.getenv("COMMON_PARENT", "/opt/app"))   # spark_jobs/common gắn vào /opt/app
 from backtest_folds import MONTHS, fold_bounds  # noqa: E402
 from common.ebm_scoring import EbmModel  # noqa: E402
-from metrics import (average_precision, bootstrap_ap_ci, card_metrics,  # noqa: E402
-                     false_alerts_to_reach, prf_at, prf_top_n, threshold_for_rate)
+from promotion import promotion_decision  # noqa: E402
+from metrics import (average_precision, bootstrap_ap_ci, brier,  # noqa: E402
+                     calibration_table, card_metrics, ece, false_alerts_to_reach, fit_platt,
+                     prf_at, prf_top_n, sigmoid, threshold_for_rate)
 
 # Không dùng age: cùng lý do bỏ age_band ở champion (spark_jobs/common/gold.py)
 FEATURES = ["amount", "category", "hour_of_day", "distance_km", "txn_count_1h",
@@ -71,7 +78,9 @@ BACKTEST = os.getenv("CHALLENGER_BACKTEST", "1") == "1"     # 0 = bỏ qua backt
 N_BOOT = int(os.getenv("N_BOOT", "200"))
 MIN_VALID_PRECISION = float(os.getenv("MIN_VALID_PRECISION", "0.5"))
 MIN_VALID_RECALL = float(os.getenv("MIN_VALID_RECALL", "0.5"))
-PROMOTE_MIN_WINS, PROMOTE_MIN_AP_GAIN = 5, 0.02            # luật thăng hạng, đặt TRƯỚC khi so
+# Ngưỡng của EBM: "f1" (mặc định, như job gold) hoặc "cost" (tiền bỏ sót + REVIEW_COST/cảnh báo)
+THRESHOLD_RULE = os.getenv("THRESHOLD_RULE", "f1")
+REVIEW_COST = float(os.getenv("REVIEW_COST", "10"))
 METRICS_TABLE, TERMS_TABLE = "gold.challenger_metrics", "gold.challenger_terms"
 
 
@@ -173,10 +182,21 @@ def parity(ebm, spec: dict, part: pd.DataFrame, n: int = 20000) -> float:
     return float(max(abs(a - b) for a, b in zip(got, ref)))
 
 
-def choose_on_validation(scores: list, labels: list) -> tuple:
-    """(tỷ lệ, ngưỡng, precision, recall) có F1 cao nhất trên VALIDATION (điểm ngoài mẫu)."""
-    best = max(((r, threshold_for_rate(scores, r)) for r in ALERT_RATES),
-               key=lambda rt: (prf_at(scores, labels, rt[1])["f1"], -rt[0]))
+def validation_cost(scores: list, labels: list, amounts: list, thr: float) -> float:
+    """Tiền gian lận bỏ sót + REVIEW_COST mỗi cảnh báo (như expected_cost của job gold)."""
+    missed = sum(a for s, y, a in zip(scores, labels, amounts) if y and s < thr)
+    return missed + REVIEW_COST * sum(s >= thr for s in scores)
+
+
+def choose_on_validation(scores: list, labels: list, amounts: list = None,
+                         rule: str = "f1") -> tuple:
+    """(tỷ lệ, ngưỡng, precision, recall) chọn trên VALIDATION (điểm ngoài mẫu): F1 cao nhất,
+    hoặc chi phí kỳ vọng thấp nhất (rule = "cost"). Hòa thì chọn tỷ lệ thấp hơn."""
+    grid = [(r, threshold_for_rate(scores, r)) for r in ALERT_RATES]
+    if rule == "cost":
+        best = min(grid, key=lambda rt: (validation_cost(scores, labels, amounts, rt[1]), rt[0]))
+    else:
+        best = max(grid, key=lambda rt: (prf_at(scores, labels, rt[1])["f1"], -rt[0]))
     m = prf_at(scores, labels, best[1])
     return best[0], best[1], m["precision"], m["recall"]
 
@@ -201,27 +221,27 @@ def backtest_ebm(df: pd.DataFrame, run_id: str, now) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def promotion_decision(bt: pd.DataFrame, max_diff: float, valid_p: float, valid_r: float) -> tuple:
-    """Luật thăng hạng (đặt trước). bt: backtest_metrics gồm dòng 'scorecard' và 'ebm' mới nhất."""
-    reasons = []
-    if max_diff >= 1e-9:
-        reasons.append(f"bang tra lech interpret {max_diff:.1e}")
-    if valid_p < MIN_VALID_PRECISION or valid_r < MIN_VALID_RECALL:
-        reasons.append(f"validation P {valid_p:.3f} / R {valid_r:.3f} duoi cong chat luong")
-    sc = bt[bt["model"] == "scorecard"].set_index("month")["average_precision"]
-    eb = bt[bt["model"] == "ebm"].set_index("month")["average_precision"]
-    months = sorted(set(sc.index) & set(eb.index))
-    if not months:
-        reasons.append("chua co backtest cua ca scorecard va ebm (chay: make backtest)")
-        return False, reasons, 0, 0.0
-    wins = int(sum(eb[m] > sc[m] for m in months))
-    gain = float(sum(eb[m] - sc[m] for m in months) / len(months))
-    need = max(1, round(PROMOTE_MIN_WINS / 6 * len(months)))
-    if wins < need:
-        reasons.append(f"chi thang {wins}/{len(months)} thang backtest (can >= {need})")
-    if gain < PROMOTE_MIN_AP_GAIN:
-        reasons.append(f"AP trung binh chi hon {gain:+.3f} (can >= {PROMOTE_MIN_AP_GAIN})")
-    return not reasons, reasons, wins, gain
+def current_champion(cat):
+    """Dòng champion mới nhất trong model_registry (dict) hoặc None."""
+    try:
+        reg = cat.load_table(REGISTRY_TABLE).scan(row_filter="status == 'champion'").to_pandas()
+    except NoSuchTableError:
+        return None
+    return None if reg.empty else reg.sort_values("created_at").iloc[-1].to_dict()
+
+
+def retire_champions(cat) -> int:
+    """Chuyển mọi dòng 'champion' cũ sang 'retired' (giữ lịch sử, chỉ một champion tại một thời
+    điểm). Trả về số dòng đã đổi."""
+    table = cat.load_table(REGISTRY_TABLE)
+    old = table.scan(row_filter="status == 'champion'").to_arrow()
+    if not old.num_rows:
+        return 0
+    table.delete(delete_filter="status == 'champion'")
+    old = old.set_column(old.schema.get_field_index("status"), "status",
+                         pa.array(["retired"] * old.num_rows))
+    cat.load_table(REGISTRY_TABLE).append(old)
+    return old.num_rows
 
 
 def latest_rows(cat, name: str, model: str) -> pd.DataFrame:
@@ -260,9 +280,15 @@ def main():
     log(f"Xong sau {time.time() - started:,.0f} giay")
     y_valid = valid["is_fraud"].astype(int).tolist()
     s_valid_ebm = ebm.decision_function(valid[FEATURES]).tolist()
-    v_rate, v_thr, v_p, v_r = choose_on_validation(s_valid_ebm, y_valid)
+    v_rate, v_thr, v_p, v_r = choose_on_validation(s_valid_ebm, y_valid,
+                                                   valid["amount"].tolist(), THRESHOLD_RULE)
     v_ap = average_precision(s_valid_ebm, y_valid)
-    log(f"EBM tren VALIDATION: ty le {v_rate:.2%}, P {v_p:.3f} R {v_r:.3f} AP {v_ap:.3f}")
+    log(f"EBM tren VALIDATION (luat {THRESHOLD_RULE}): ty le {v_rate:.2%}, P {v_p:.3f} "
+        f"R {v_r:.3f} AP {v_ap:.3f}")
+    # Calibration: Platt trên VALIDATION -> xác suất gian lận
+    calib_a, calib_b = fit_platt(s_valid_ebm, y_valid)
+    log(f"Calibration (Platt, hoc tren VALIDATION): P = sigmoid({calib_a:.3f} * diem "
+        f"{calib_b:+.3f})")
 
     # 2. So trên TEST: champion = đúng cảnh báo đã xuất bản
     y = test["is_fraud"].astype(int).tolist()
@@ -336,22 +362,55 @@ def main():
             f"~{len(MONTHS) * 2} phut)")
         append(cat, BACKTEST_TABLE, backtest_ebm(df, run_id, now))
 
+    # 3b. Calibration trên TEST: điểm thô coi như xác suất vs sau Platt
+    p_raw = [sigmoid(x) for x in s_ebm]
+    p_cal = [sigmoid(calib_a * x + calib_b) for x in s_ebm]
+    ece_raw, ece_cal = ece(p_raw, y), ece(p_cal, y)
+    brier_raw, brier_cal = brier(p_raw, y), brier(p_cal, y)
+    log(f"Calibration tren TEST: ECE {ece_raw:.4f} -> {ece_cal:.4f} | "
+        f"Brier {brier_raw:.5f} -> {brier_cal:.5f}")
+    log(f"   {'khoang xac suat':<16} {'giao dich':>10} {'du doan':>8} {'thuc te':>8}")
+    for band, cnt, pred, real in calibration_table(p_cal, y):
+        log(f"   {band:<16} {cnt:>10,} {pred:>8.3f} {real:>8.3f}")
+
     # 4. Xuất bảng tra, kiểm tra khớp điểm, áp luật thăng hạng
     spec = export_ebm(ebm)
     max_diff = parity(ebm, spec, df)
-    bt = pd.concat([latest_rows(cat, BACKTEST_TABLE, "scorecard"),
-                    latest_rows(cat, BACKTEST_TABLE, "ebm")])
-    promote, why, wins, gain = promotion_decision(bt, max_diff, v_p, v_r)
+    champion = current_champion(cat)
+    cand_bt = latest_rows(cat, BACKTEST_TABLE, "ebm")
+    cand_bt = cand_bt[cand_bt["run_id"] == run_id] if len(cand_bt) else cand_bt
+    if champion is not None:
+        refresh, baseline = True, f"champion EBM {champion['model_id'][:8]}"
+        try:
+            bt_all = cat.load_table(BACKTEST_TABLE).scan(row_filter="model == 'ebm'").to_pandas()
+        except NoSuchTableError:
+            bt_all = pd.DataFrame()
+        base_bt = bt_all[bt_all["run_id"] == champion["model_id"]] if len(bt_all) else bt_all
+    else:
+        refresh, baseline = False, "scorecard"
+        base_bt = latest_rows(cat, BACKTEST_TABLE, "scorecard")
+
+    def by_month(rows):
+        return dict(zip(rows["month"], rows["average_precision"])) if len(rows) else {}
+
+    promote, why, wins, gain = promotion_decision(
+        by_month(base_bt), by_month(cand_bt), max_diff, v_p, v_r, refresh,
+        MIN_VALID_PRECISION, MIN_VALID_RECALL)
     status = "champion" if promote else "candidate"
     log(f"Bang tra EBM: {len(spec['terms'])} thanh phan, lech interpret toi da {max_diff:.1e}")
-    log(f"Backtest: EBM thang {wins} thang, AP trung binh {gain:+.3f} so voi scorecard")
+    log(f"Backtest so voi {baseline}: ung vien thang {wins} thang, AP trung binh {gain:+.3f}")
     log(f"LUAT THANG HANG -> {status.upper()}" + ("" if promote else ": " + "; ".join(why)))
+    if promote and champion is not None:
+        log(f"Champion cu -> retired ({retire_champions(cat)} dong)")
     append(cat, REGISTRY_TABLE, pd.DataFrame([{
         "model_id": run_id, "created_at": now, "model_type": "ebm", "status": status,
         "reason": "; ".join(why) or "dat ca 4 dieu kien", "trained_until": pd.Timestamp(
             VALID_START), "alert_rate": v_rate, "threshold": v_thr,
         "valid_precision": v_p, "valid_recall": v_r, "valid_ap": v_ap,
         "backtest_wins": wins, "backtest_ap_gain": gain, "parity_max_diff": max_diff,
+        "baseline": baseline, "threshold_rule": THRESHOLD_RULE,
+        "calib_a": calib_a, "calib_b": calib_b, "test_ece_raw": ece_raw,
+        "test_ece_calibrated": ece_cal, "test_brier_calibrated": brier_cal,
         "features": ",".join(FEATURES), "model_json": json.dumps(spec)}]))
     log(f"Da ghi lakehouse.{METRICS_TABLE}, {TERMS_TABLE}, {BACKTEST_TABLE}, {REGISTRY_TABLE} "
         f"(run_id {run_id[:8]}). Xong sau {time.time() - started:,.0f} giay.")

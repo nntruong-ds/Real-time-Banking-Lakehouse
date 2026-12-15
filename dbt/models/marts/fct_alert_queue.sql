@@ -8,6 +8,8 @@ select
     category,
     amount,
     round(score, 2)                     as score,
+    -- xác suất gian lận đã hiệu chỉnh (Platt) khi champion là EBM; NULL với scorecard
+    round(fraud_probability, 4)         as fraud_probability,
     array_join(reasons, ', ')           as reasons_text,
     is_fraud                            as is_true_fraud
 from {{ source('gold', 'fraud_alerts') }}

@@ -59,3 +59,19 @@ def test_bootstrap_ap_ci_card_blocks():
     assert lo <= point <= hi and 0.0 <= lo <= hi <= 1.0
     # cùng seed -> cùng kết quả (tái lập được)
     assert bootstrap_ap_ci(cards, scores, labels, n_boot=50) == (lo, hi)
+
+
+def test_platt_brier_ece():
+    from metrics import brier, calibration_table, ece, fit_platt, sigmoid
+    import random
+    rng = random.Random(1)
+    # dữ liệu thật sự theo P = sigmoid(2*s - 3): Platt phải tìm lại gần (2, -3)
+    scores = [rng.uniform(-2, 4) for _ in range(4000)]
+    labels = [1 if rng.random() < sigmoid(2 * s - 3) else 0 for s in scores]
+    a, b = fit_platt(scores, labels)
+    assert a == pytest.approx(2, abs=0.3) and b == pytest.approx(-3, abs=0.4)
+    good = [sigmoid(a * s + b) for s in scores]
+    bad = [sigmoid(s) for s in scores]                     # điểm thô coi như xác suất: lệch
+    assert brier(good, labels) < brier(bad, labels)
+    assert ece(good, labels) < 0.05 < ece(bad, labels)
+    assert sum(r[1] for r in calibration_table(good, labels)) == len(labels)
