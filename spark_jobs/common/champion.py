@@ -14,6 +14,28 @@ REGISTRY_TABLE = "lakehouse.gold.model_registry"
 EBM_INPUTS = ["amount", "category", "hour_of_day", "distance_km", "txn_count_1h", "txn_count_24h",
               "amount_sum_24h", "card_avg_amount_30d", "amount_ratio_30d", "secs_since_prev"]
 
+# Điểm realtime do job stream ghi. Định nghĩa ở đây (DS-4) để job gold cũng tạo bảng rỗng:
+# dbt đọc bảng này (fct_realtime_monitoring) kể cả khi chưa bật luồng realtime.
+REALTIME_TABLE = "lakehouse.gold.realtime_scores"
+CREATE_REALTIME = f"""
+CREATE TABLE IF NOT EXISTS {REALTIME_TABLE} (
+    transaction_id    STRING,
+    card_token        STRING,
+    event_time        TIMESTAMP,
+    category          STRING,
+    amount            DOUBLE,
+    score             DOUBLE,
+    fraud_probability DOUBLE,
+    is_alert          BOOLEAN,
+    reasons           ARRAY<STRING>,
+    model_id          STRING,
+    kafka_timestamp   TIMESTAMP  COMMENT 'Lúc producer gửi vào Kafka',
+    scored_time       TIMESTAMP  COMMENT 'Lúc mẻ streaming chấm điểm xong (bắt đầu MERGE)'
+)
+USING iceberg
+PARTITIONED BY (months(event_time))
+"""
+
 
 def load_champion(spark):
     """Dòng mới nhất có status = 'champion' trong gold.model_registry (EBM đã qua luật thăng hạng

@@ -56,6 +56,16 @@ models:
       - name: transaction_id
         data_tests: [not_null, unique]
 
+  - name: fct_realtime_monitoring
+    description: >
+      Hiệu năng champion trên luồng realtime theo ngày: precision / recall theo nhãn thật (chỉ tin
+      khi labels_mature), số gian lận kỳ vọng theo xác suất đã hiệu chỉnh, độ trễ Kafka -> điểm
+    columns:
+      - name: event_date
+        data_tests: [not_null]
+      - name: labels_mature
+        data_tests: [not_null]
+
   - name: fct_compaction
     description: Số file và thời gian truy vấn trước/sau lần gộp file thật của từng bảng
 
@@ -118,3 +128,27 @@ unit_tests:
     expect:
       rows:
         - {precision: 0.8, recall: 0.76, alerts: 2000, frauds: 10, frauds_caught: 8, pct_fraud_amount_caught: 75.0}
+
+  - name: realtime_monitoring_label_delay
+    description: >
+      Precision / recall đúng theo nhãn Silver; ngày trong 7 ngày cuối (nhãn chưa về đủ) có
+      labels_mature = false; expected_frauds = tổng xác suất
+    model: fct_realtime_monitoring
+    given:
+      - input: source('gold', 'realtime_scores')
+        rows:
+          - {transaction_id: t1, model_id: m1, event_time: "2020-12-01 10:00:00", is_alert: true, fraud_probability: 0.9, kafka_timestamp: "2026-12-01 10:00:00", scored_time: "2026-12-01 10:00:10"}
+          - {transaction_id: t2, model_id: m1, event_time: "2020-12-01 11:00:00", is_alert: true, fraud_probability: 0.6, kafka_timestamp: "2026-12-01 10:00:00", scored_time: "2026-12-01 10:00:20"}
+          - {transaction_id: t3, model_id: m1, event_time: "2020-12-01 12:00:00", is_alert: false, fraud_probability: 0.3, kafka_timestamp: "2026-12-01 10:00:00", scored_time: "2026-12-01 10:00:30"}
+          - {transaction_id: t4, model_id: m1, event_time: "2020-12-30 09:00:00", is_alert: false, fraud_probability: 0.1, kafka_timestamp: "2026-12-01 10:00:00", scored_time: "2026-12-01 10:00:10"}
+      - input: source('silver', 'transactions')
+        rows:
+          - {transaction_id: t1, is_fraud: 1, event_time: "2020-12-01 10:00:00"}
+          - {transaction_id: t2, is_fraud: 0, event_time: "2020-12-01 11:00:00"}
+          - {transaction_id: t3, is_fraud: 1, event_time: "2020-12-01 12:00:00"}
+          - {transaction_id: t4, is_fraud: 0, event_time: "2020-12-30 09:00:00"}
+          - {transaction_id: t5, is_fraud: 0, event_time: "2020-12-31 23:00:00"}
+    expect:
+      rows:
+        - {event_date: "2020-12-01", scored: 3, alerts: 2, frauds: 2, frauds_caught: 1, precision: 0.5, recall: 0.5, expected_frauds: 1.8, labels_mature: true}
+        - {event_date: "2020-12-30", scored: 1, alerts: 0, frauds: 0, frauds_caught: 0, precision: null, recall: null, expected_frauds: 0.1, labels_mature: false}

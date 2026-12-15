@@ -37,7 +37,8 @@ from pyspark import StorageLevel
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from common.champion import load_champion, score_with_ebm, with_probability
+from common.champion import (CREATE_REALTIME, REALTIME_TABLE, load_champion, score_with_ebm,
+                             with_probability)
 from common.gold import card_features
 from common.pii import load_key
 from common.streaming import (DLQ_TOPIC, KAFKA_BOOTSTRAP, SOURCE_TOPIC, TRIGGER, checkpoint,
@@ -46,29 +47,10 @@ from common.tables import (BRONZE_TABLE, DLQ_TABLE, SILVER_TABLE, create_tables,
                            invalid_rows, to_silver, valid_rows)
 
 OFFSET_KEY = ["kafka_partition", "kafka_offset"]
-REALTIME_TABLE = "lakehouse.gold.realtime_scores"
 # Lịch sử cần cho đặc trưng dài nhất (trung bình 30 ngày của thẻ) + 1 ngày dự phòng
 LOOKBACK_DAYS = int(os.getenv("REALTIME_LOOKBACK_DAYS", "31"))
 CHAMPION_REFRESH_SECS = int(os.getenv("CHAMPION_REFRESH_SECS", "300"))
 
-CREATE_REALTIME = f"""
-CREATE TABLE IF NOT EXISTS {REALTIME_TABLE} (
-    transaction_id    STRING,
-    card_token        STRING,
-    event_time        TIMESTAMP,
-    category          STRING,
-    amount            DOUBLE,
-    score             DOUBLE,
-    fraud_probability DOUBLE,
-    is_alert          BOOLEAN,
-    reasons           ARRAY<STRING>,
-    model_id          STRING,
-    kafka_timestamp   TIMESTAMP  COMMENT 'Lúc producer gửi vào Kafka',
-    scored_time       TIMESTAMP  COMMENT 'Lúc mẻ streaming chấm điểm xong (bắt đầu MERGE)'
-)
-USING iceberg
-PARTITIONED BY (months(event_time))
-"""
 _champion = {"row": None, "loaded": 0.0}
 
 

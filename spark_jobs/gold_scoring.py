@@ -44,7 +44,7 @@ from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURE_NAMES, FEATURES, PSI
                          card_level_metrics, precision_at_k_ceiling, precision_at_k_daily,
                          roc_auc, scorecard_with_weights, thresholds_for_rates,
                          train_scorecard, with_split, woe_columns)
-from common.champion import load_champion, score_with_ebm, with_probability
+from common.champion import CREATE_REALTIME, load_champion, score_with_ebm, with_probability
 from common.tables import SILVER_TABLE
 from common.versioning import create_tag, prune_tags, tag_name
 
@@ -218,6 +218,7 @@ def main():
     spark = SparkSession.builder.appName("gold_scoring").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {GOLD_NS}")
+    spark.sql(CREATE_REALTIME)      # rỗng tới khi bật luồng realtime; dbt luôn đọc được (DS-4)
 
     # 1. Đặc trưng ---------------------------------------------------------------
     log(f"Doc {SILVER_TABLE}, tinh dac trung theo the...")
@@ -346,7 +347,10 @@ def main():
         scored = scored.withColumn("fraud_probability", F.lit(None).cast("double"))
     final = (scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
              .withColumn("run_id", F.lit(run_id))       # điểm này do lần chạy / mô hình nào
-             .withColumn("model_type", F.lit(model_type)))
+             .withColumn("model_type", F.lit(model_type))
+             # mô hình nào chấm điểm (đối chiếu với gold.realtime_scores, dbt test parity)
+             .withColumn("model_id", F.lit(champ_model["model_id"] if champ_model is not None
+                                           else None).cast("string")))
     cards = card_level_metrics(final)
 
     # 5. Cổng chất lượng: không đạt thì chỉ ghi lịch sử, giữ nguyên bảng gold cũ ------
@@ -387,7 +391,7 @@ def main():
     keep = (["transaction_id", "card_token", "card_last4", "merchant", "category", "amount",
              "age", "distance_km", "event_time", "is_fraud", "ingest_source", "split"]
             + FEATURE_COLS + ["score", "fraud_probability", "is_alert", "reasons", "run_id",
-                              "model_type"])
+                              "model_type", "model_id"])
     replace_table(spark, final.select(*keep), FEATURES_TABLE)
     replace_table(spark, final.where("is_alert").select(
         "transaction_id", "card_token", "card_last4", "event_time", "merchant", "category",

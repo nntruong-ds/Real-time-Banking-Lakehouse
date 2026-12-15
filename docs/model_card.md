@@ -219,6 +219,31 @@ reasons, Kafka timestamp, scoring time).
 Parity test on 20,000 real TEST transactions replayed through Kafka: **20,000 / 20,000 identical
 scores** (max difference 0), identical alert flags and reason codes as the batch gold job.
 Kafka-to-score latency p50 16.8 s, p95 32.6 s, dominated by the 15 s micro-batch trigger.
+A second run for DS-4 gave the same 20,000 / 20,000 (p50 14.0 s, p95 31.6 s). On those 8 replayed
+days the real-time monitoring mart reports 51 alerts, precision 0.961, recall 0.72, and 73 expected
+vs 68 observed frauds.
+
+## Error analysis (DS-4)
+
+Transaction recall (0.744) understates protection: a bank blocks the card at the first confirmed
+alert, so fraud after that point costs nothing. Every TEST fraud transaction, by its timing relative
+to the card's first alert ([full analysis](../reports/error_analysis.md)):
+
+| Outcome | Fraud transactions | Fraud amount |
+| --- | --- | --- |
+| Alerted | 1,596 (74.4%) | 80.9% |
+| Missed, card already flagged (no loss) | 347 (16.2%) | 10.9% |
+| Missed before the card's first alert | 185 (8.6%) | 7.6% |
+| Missed, card never flagged | 17 (0.8%) | 0.6% |
+
+Costly misses (the last two rows, 8.2% of fraud dollars) are smaller (median $324 vs $629), earlier
+in the day (median 12:00 vs 22:00) and on cards with fewer recent transactions (2 vs 4 in 24 h) than
+alerted frauds. Miss rates are highest in `personal_care` (30%), `grocery_net` (24%) and
+`food_dining` (20%). Amount was the strongest term on 162 of the 202 but not enough to cross the
+threshold; a card-level novelty feature (first purchase in a category or at a merchant) is the
+next candidate. Of 1,619 alerts, 23 are false (0.004% of transactions).
+
+Charts for every section of this card: [reports/](../reports/README.md).
 
 ## Threshold and cost
 
@@ -241,21 +266,37 @@ depends on analyst capacity, so the default stays F1.
 - Quality gate on VALIDATION before any publication; blocked runs are kept in `model_metrics`
   with `published = false`, and the dashboard keeps showing the last published run.
 - dbt reconciliation tests Bronze = Silver = Gold, freshness checks, contracts on dashboard tables.
+- **Real-time performance (DS-4):** `marts.fct_realtime_monitoring` joins every real-time score
+  with its Silver label per day: precision, recall, expected vs observed frauds (sum of calibrated
+  probabilities, a live calibration check) and latency. Days younger than the 7-day label delay are
+  flagged `labels_mature = false` and should not be read as performance.
+- **Training–serving skew (DS-4):** dbt test `assert_realtime_batch_parity` fails the build if a
+  transaction scored by the same `model_id` gets a different score or alert decision in the stream
+  than in the batch job.
 
 ## Limitations and caveats
 
 - **Synthetic data.** Patterns are cleaner than real fraud; absolute numbers will not transfer.
 - **TEST was looked at repeatedly** while the project evolved (feature and weighting changes were
   decided on VALIDATION first, then confirmed on TEST), so it is not a single-use holdout.
-- **No label delay** is simulated: labels arrive with the transaction. Real chargebacks arrive days
-  to weeks later.
-- **Seasonality**: precision halves in December; a monthly retrain or a seasonal feature is needed.
+- ~~**No label delay** is simulated: labels arrive with the transaction. Real chargebacks arrive days
+  to weeks later.~~ Corrected in DS-4: the backtest trains only on labels at least 7 days old, and
+  real-time monitoring trusts precision / recall only for days whose labels have matured
+  (`labels_mature`). The single TEST split and the daily gold job still read labels as they arrive.
+- ~~**Seasonality**: precision halves in December; a monthly retrain or a seasonal feature is needed.~~
+  Corrected in DS-4: this holds for the **scorecard** (December precision 0.46 even when retrained
+  monthly). The EBM champion keeps 0.978 in December; its December *recall* (0.698) is the lowest
+  month, so seasonality still deserves monitoring.
 - **Fairness**: false-positive rate differs about 3× across age groups without age as an input; this
   should be monitored and, for real use, reviewed with compliance.
 - ~~The challenger lacks per-alert reason codes until it is exported to lookup tables.~~
   Done in DS-2: the EBM is exported to lookup tables and scored in Spark with reason codes.
 - The production EBM was trained on data up to 2020-04-21 (the validation window is held out to
-  choose its threshold); the weekly `lakehouse_model_review` DAG retrains and re-evaluates it.
+  choose its threshold and fit calibration, so threshold and probabilities belong to exactly the
+  model that serves). It therefore ignores the two most recent months of training data — a
+  deliberate trade-off. The weekly `lakehouse_model_review` DAG re-runs backtest and challenger, but
+  `VALID_START` is fixed and the replayed dataset does not grow, so the re-run reproduces the same
+  model; in production `VALID_START` would move with the run date (it is an environment variable).
 - ~~Promotion compares the EBM against the scorecard backtest; a future EBM candidate is compared
   against the same baseline, not yet against the current EBM champion.~~ Done in DS-3: once an EBM
   is champion, candidates must be non-inferior to it.

@@ -48,7 +48,7 @@ if not os.path.isabs(PROJECT_DIR):
 SPARK_IMAGE = os.environ.get("SPARK_IMAGE", "lakehouse-spark:3.5.9-iceberg1.10.0")
 DBT_IMAGE = os.environ.get("DBT_IMAGE", "lakehouse-dbt:1.11.16")
 NESSIE_GC_IMAGE = os.environ.get("NESSIE_GC_IMAGE", "ghcr.io/projectnessie/nessie-gc:0.108.8")
-CHALLENGER_IMAGE = os.environ.get("CHALLENGER_IMAGE", "lakehouse-challenger:0.7.3")
+CHALLENGER_IMAGE = os.environ.get("CHALLENGER_IMAGE", "lakehouse-challenger:0.7.3-r2")
 # Giữ lại lịch sử (time travel) bao lâu: file chỉ còn được commit CŨ HƠN mốc này dùng thì bị xóa
 NESSIE_GC_CUTOFF = os.environ.get("NESSIE_GC_CUTOFF", "P7D")
 SPARK_POOL = os.environ.get("LAKEHOUSE_SPARK_POOL", "default_pool")

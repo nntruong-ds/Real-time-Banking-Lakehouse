@@ -12,6 +12,8 @@ vars:
   # Cổng chất lượng mô hình: lần chạy job gold mới nhất phải đạt ít nhất mức này trên VALIDATION
   min_precision: 0.5
   min_recall: 0.5
+  # Nhãn gian lận về trễ bao nhiêu ngày (fct_realtime_monitoring.labels_mature), như backtest
+  label_delay_days: 7
 
 models:
   lakehouse:

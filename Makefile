@@ -1,6 +1,6 @@
 # Lệnh tắt cho các việc hay làm. Mỗi lệnh chỉ gọi docker compose / script có sẵn (xem README).
 #   make help
-.PHONY: help up down test demo backfill gold dbt maintenance backtest challenger gc check lint reset
+.PHONY: help up down test demo backfill gold dbt maintenance backtest challenger reports gc check lint reset
 
 help:           ## Liệt kê các lệnh
 	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-12s %s\n", $$1, $$2}'
@@ -34,6 +34,9 @@ backtest:       ## Backtest scorecard theo tháng (nhãn trễ 7 ngày, CI boots
 
 challenger:     ## Challenger EBM so với scorecard trên TEST
 	docker compose --profile jobs run --rm challenger
+
+reports:        ## Biểu đồ + phân tích gian lận lọt -> reports/ (sau gold/challenger)
+	docker compose --profile jobs run --rm reports
 
 gc:             ## Nessie GC: xóa file không còn commit nào dùng
 	docker compose --profile jobs run --rm nessie-gc

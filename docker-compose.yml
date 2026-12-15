@@ -457,7 +457,7 @@ services:
   #   docker compose --profile jobs run --rm challenger
   challenger:
     build: ./docker/challenger
-    image: lakehouse-challenger:0.7.3
+    image: lakehouse-challenger:0.7.3-r2       # r2: thêm matplotlib (service reports)
     container_name: challenger
     profiles: [jobs]
     environment:
@@ -471,6 +471,27 @@ services:
         condition: service_healthy
     restart: "no"
     mem_limit: 3g
+    networks: [lakehouse]
+
+  # Báo cáo (DS-4): biểu đồ + phân tích gian lận lọt từ bảng Gold -> thư mục reports/ (ghi được)
+  #   docker compose --profile jobs run --rm reports
+  reports:
+    image: lakehouse-challenger:0.7.3-r2
+    container_name: reports
+    profiles: [jobs]
+    entrypoint: ["python3", "/opt/app/ml/reports.py"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:-admin}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-password}
+    volumes:
+      - ./ml:/opt/app/ml:ro
+      - ./spark_jobs/common:/opt/app/common:ro
+      - ./reports:/opt/app/reports
+    depends_on:
+      nessie:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 2g
     networks: [lakehouse]
 
   # dbt (Giai đoạn 4): dựng bảng báo cáo iceberg.marts.* bằng SQL trên Trino + test đối soát.

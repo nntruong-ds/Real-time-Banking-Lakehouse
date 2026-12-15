@@ -52,6 +52,15 @@ EBM in production (its own validation-chosen threshold, ~8 alerts/day): precisio
   on a replay test, Kafka-to-score latency p50 17 s / p95 33 s.
 - **Calibrated probabilities:** Platt scaling on the validation window, ECE 0.0001 on TEST; every
   score comes with a `fraud_probability`.
+- **Error analysis:** transaction recall (74%) understates protection — 90.6% of fraud transactions
+  are alerted or hit a card already flagged; real losses are 202 transactions, 8.2% of fraud
+  dollars, mostly small daytime purchases that look like normal spending.
+- **Live monitoring:** a dbt mart joins real-time scores back to matured labels (precision, recall,
+  expected vs observed frauds, latency); a dbt test fails the build on any stream/batch score
+  mismatch.
+
+**Case study with charts:** [reports/](reports/README.md) — backtest with confidence intervals,
+precision–recall, error analysis, drift heatmap, calibration.
 
 - **Honest evaluation:** time-based split, point-in-time features (unit-tested against leakage),
   threshold and quality gate on a validation window, card-level metrics, precision@10/day reported
@@ -244,7 +253,7 @@ docker compose ps -a
 docker compose --profile jobs run --rm spark-tools
 ```
 
-**Kết quả đúng:** dòng cuối `63 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
+**Kết quả đúng:** dòng cuối `68 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
 
 | File test | Kiểm tra gì |
 | --- | --- |
@@ -340,6 +349,8 @@ docker logs -f lakehouse-stream
 ```
 
 Nếu đã có champion EBM (xem Bước 8, mục Challenger), job này còn **chấm điểm realtime** mỗi giao dịch mới vào `gold.realtime_scores` (điểm, `fraud_probability`, cảnh báo, lý do, `kafka_timestamp`, `scored_time`), bằng đúng hàm đặc trưng và bảng tra của job gold; log in `Cham diem realtime: champion EBM ...` lúc khởi động. Xem nhanh: `SELECT * FROM iceberg.gold.realtime_scores WHERE is_alert ORDER BY scored_time DESC LIMIT 10`.
+
+**Giám sát realtime (DS-4).** Sau `dbt build` (Bước 9), mart `marts.fct_realtime_monitoring` cho mỗi ngày giao dịch: số giao dịch được chấm, cảnh báo, gian lận thật, precision / recall theo nhãn Silver, `expected_frauds` (tổng xác suất đã hiệu chỉnh — gần `frauds` nghĩa là calibration còn đúng), độ trễ p50 / p95. Nhãn gian lận về trễ nên chỉ tin các ngày `labels_mature = true` (cũ hơn 7 ngày so với giao dịch mới nhất, đổi bằng biến dbt `label_delay_days`). Test dbt `assert_realtime_batch_parity` báo lỗi nếu một giao dịch được cùng mô hình chấm khác điểm giữa stream và batch.
 
 Job `lakehouse-stream` ([`spark_jobs/stream_ingestion.py`](spark_jobs/stream_ingestion.py)) đọc Kafka một lần; mỗi mẻ ghi Bronze, DLQ và Silver bằng `MERGE ... WHEN NOT MATCHED INSERT` theo khóa tự nhiên (Bronze/DLQ: partition + offset Kafka; Silver: `transaction_id`). Đổi qua lại hai chế độ không sinh bản trùng: job gộp đọc lại Kafka từ đầu và MERGE bỏ qua dòng đã có. Spark UI: http://localhost:4045.
 
@@ -446,6 +457,15 @@ docker compose --profile jobs run --rm gold          # nếu EBM vừa thành ch
 
 Challenger so thêm **LightGBM** (mốc trần hộp đen) cùng giao thức, backtest EBM trên đúng 6 tháng của scorecard, xuất EBM thành bảng tra JSON và kiểm tra khớp điểm với `interpret`, rồi áp luật đặt trước: (1) bảng tra lệch < 1e-9, (2) validation qua cổng chất lượng, (3) backtest thắng ≥ 5/6 tháng, (4) AP trung bình hơn ≥ 0,02. Đạt cả 4 → `gold.model_registry` ghi `status = 'champion'` và log in `LUAT THANG HANG -> CHAMPION`; không đạt → `candidate` kèm lý do. Khi **đã có** champion EBM, ứng viên mới chỉ cần không tệ hơn champion đó (thắng ≥ 3/6 tháng, AP trung bình kém ≤ 0,005); champion cũ chuyển `retired`. Challenger cũng học **calibration** (Platt) và in bảng "khoảng xác suất / dự đoán / thực tế"; ngưỡng EBM theo chi phí: `-e THRESHOLD_RULE=cost`. Muốn quay về scorecard: đổi `status` của dòng champion sang `retired` (vd qua Trino: `UPDATE iceberg.gold.model_registry SET status = 'retired' WHERE status = 'champion'`) rồi chạy lại `gold`. Bỏ backtest để chạy nhanh: `-e CHALLENGER_BACKTEST=0`.
 
+**Báo cáo và phân tích lỗi (DS-4).** Sau `gold` / `backtest` / `challenger`:
+
+```bash
+docker compose --profile jobs build challenger      # image có thêm matplotlib (tag 0.7.3-r2)
+make reports                                         # = docker compose --profile jobs run --rm reports (~1 phút)
+```
+
+Script [`ml/reports.py`](ml/reports.py) đọc lại các bảng Gold và ghi vào [`reports/`](reports/): đường precision–recall trên TEST, AP backtest theo tháng kèm khoảng tin cậy (scorecard vs EBM), heatmap PSI, biểu đồ calibration, và [`reports/error_analysis.md`](reports/error_analysis.md) — gian lận bị lọt thuộc nhóm nào (lọt sau khi thẻ đã bị cảnh báo thì không mất tiền), lọt nhiều ở danh mục / khoảng tiền nào, cảnh báo sai rơi vào đâu. Mọi con số được tính lại từ bảng, không chép tay; câu chuyện tổng hợp: [`reports/README.md`](reports/README.md).
+
 ---
 
 ## Bước 9 — dbt, bảo trì Iceberg và Airflow
@@ -463,7 +483,7 @@ docker compose --profile jobs --profile airflow build dbt airflow     # làm 1 l
 ```bash
 docker compose --profile jobs run --rm maintenance   # gộp file nhỏ, in số file + thời gian truy vấn trước/sau (tắt realtime trước)
 docker compose --profile jobs run --rm nessie-gc     # xóa file không còn commit nào trong 7 ngày gần nhất dùng
-docker compose --profile jobs run --rm dbt           # dbt build: 3 bảng báo cáo + 18 test (gồm test đối soát)
+docker compose --profile jobs run --rm dbt           # dbt build: 8 bảng báo cáo + 29 test dữ liệu (đối soát, khớp điểm realtime) + 3 unit test
 ```
 
 **Hoặc để Airflow điều phối:**
@@ -535,6 +555,8 @@ Dashboard nằm trong `superset/` dạng YAML. Sửa trên giao diện xong: `ba
 | Chạy luồng realtime bằng 1 job gộp (ít RAM hơn) | `docker compose --profile realtime1 up -d` (thay cho `--profile realtime`) |
 | So scorecard với challenger EBM | `make challenger` |
 | Backtest scorecard theo tháng | `make backtest` |
+| Vẽ lại biểu đồ + phân tích gian lận lọt vào `reports/` | `make reports` |
+| Hiệu năng mô hình trên luồng realtime theo ngày | `SELECT * FROM iceberg.marts.fct_realtime_monitoring ORDER BY event_date` |
 | Chọn ngưỡng theo chi phí thay vì F1 | `docker compose --profile jobs run --rm -e THRESHOLD_RULE=cost gold` |
 | Xem DAG có lỗi nạp không | `docker exec airflow airflow dags list-import-errors` |
 | Gỡ một mẻ streaming bị kẹt (tràn bộ nhớ lặp lại) | `bash scripts/go_me_ket.sh` |
@@ -613,9 +635,10 @@ Real-time-Banking-Lakehouse/
 │       ├── ebm_scoring.py          # Chấm điểm EBM bằng bảng tra (Python thuần) + lý do cảnh báo
 │       ├── champion.py             # Nạp champion từ registry, chấm điểm EBM trong Spark, xác suất (batch + stream dùng chung)
 │       └── streaming.py            # Đọc Kafka, in tiến độ (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ)
-├── tests/                          # 67 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 2 unit test dbt + dữ liệu mẫu tự sinh
+├── tests/                          # 72 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 3 unit test dbt + dữ liệu mẫu tự sinh
 ├── docs/model_card.md              # Model card: dữ liệu, cách đánh giá, kết quả, theo tháng / nhóm tuổi / danh mục, giới hạn
-├── ml/                             # Challenger EBM + LightGBM, xuất mô hình (challenger_ebm.py), luật thăng hạng (promotion.py), thước đo + bootstrap + calibration (metrics.py), fold backtest (backtest_folds.py)
+├── ml/                             # Challenger EBM + LightGBM, xuất mô hình (challenger_ebm.py), luật thăng hạng (promotion.py), thước đo + bootstrap + calibration (metrics.py), fold backtest (backtest_folds.py), phân tích gian lận lọt (error_analysis.py), biểu đồ (reports.py)
+├── reports/                        # Case study, phân tích lỗi và biểu đồ do ml/reports.py sinh từ bảng Gold
 ├── Makefile                        # Lệnh tắt: make help / up / test / demo / gold / dbt / reset
 ├── sql/                            # check_bronze / check_silver / check_gold / check_marts cho Trino
 └── scripts/
@@ -658,6 +681,7 @@ Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dư
 - [x] **Giai đoạn 5.6 (DS-1)** — So challenger công bằng (cùng số cảnh báo / cùng recall), cổng chất lượng đọc VALIDATION, metric theo thẻ, precision@10 kèm mức trần, bỏ đặc trưng tuổi, [model card](docs/model_card.md)
 - [x] **DS-2** — Backtest theo tháng có độ trễ nhãn + khoảng tin cậy, ngưỡng theo chi phí, đưa EBM lên champion (chấm điểm trong Spark bằng bảng tra, giữ lý do cảnh báo), LightGBM làm mốc trần
 - [x] **DS-3** — Calibration (Platt, `fraud_probability`), chọn ngưỡng EBM theo chi phí trong challenger, so ứng viên mới với champion EBM hiện tại (luật "không tệ hơn"), chấm điểm realtime trong job stream gộp (khớp batch 20.000/20.000)
+- [x] **DS-4** — Giám sát realtime theo nhãn đã về (`fct_realtime_monitoring`) + test dbt khớp điểm stream/batch, phân tích gian lận lọt (90,6% gian lận bị cảnh báo hoặc rơi vào thẻ đã bị cảnh báo; mất 8,2% tiền), thư mục [`reports/`](reports/README.md) với biểu đồ và case study, sửa các dòng cũ trong model card
 - [ ] Để sau, chỉ khi cần: đổi catalog Nessie sang Iceberg JDBC
 - [ ] **Giai đoạn 6** — CD (đẩy image lên GHCR), benchmark trước/sau bảo trì, hoàn thiện README
 

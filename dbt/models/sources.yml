@@ -43,6 +43,11 @@ sources:
               - accepted_values:
                   arguments:
                     values: ["train", "test"]
+      - name: realtime_scores
+        description: Điểm EBM do job stream chấm từng giao dịch (job gold tạo bảng rỗng nếu chưa bật realtime)
+        columns:
+          - name: transaction_id
+            data_tests: [not_null, unique]
       - name: fraud_alerts
         description: Giao dịch bị cảnh báo (điểm >= ngưỡng)
       - name: feature_drift
