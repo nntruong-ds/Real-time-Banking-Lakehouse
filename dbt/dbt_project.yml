@@ -9,7 +9,7 @@ model-paths: ["models"]
 test-paths: ["tests"]
 
 vars:
-  # Cổng chất lượng mô hình: lần chạy job gold mới nhất phải đạt ít nhất mức này trên TEST
+  # Cổng chất lượng mô hình: lần chạy job gold mới nhất phải đạt ít nhất mức này trên VALIDATION
   min_precision: 0.5
   min_recall: 0.5
 

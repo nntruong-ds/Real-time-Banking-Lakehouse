@@ -31,7 +31,12 @@ Tầng Gold — đặc trưng theo thẻ và chấm điểm gian lận bằng sc
 3) ĐÁNH GIÁ — học trên TRAIN (fraudTrain, tới 21/06/2020), đo trên TEST (fraudTest, 6 tháng
    cuối 2020) mà scorecard chưa từng thấy. Tỷ lệ cảnh báo (ngưỡng) chọn trên VALIDATION = 2 tháng
    cuối TRAIN, với một scorecard học trên phần TRAIN trước đó (không chọn trên chính dữ liệu vừa
-   học); giữ nguyên khi đo TEST -> con số trên TEST là con số trung thực.
+   học); giữ nguyên khi đo TEST. Cổng chất lượng cũng đọc VALIDATION; TEST chỉ để báo cáo.
+   Lưu ý trung thực: TEST đã được xem lại qua nhiều phiên bản (theo dõi tiến độ 0,62 -> 0,80), nên
+   nó không còn là holdout "mở một lần" — mọi lựa chọn (đặc trưng, trọng số, ngưỡng) đều được
+   quyết định trên VALIDATION trước, TEST chỉ xác nhận lại.
+4) ĐO THEO THẺ — card_level_metrics(): tỷ lệ thẻ bị lộ được phát hiện, số giao dịch gian lận
+   lọt qua trước cảnh báo đầu tiên. precision@k luôn báo kèm mức trần (precision_at_k_ceiling).
 
 Mọi hàm ở đây là phép biến đổi DataFrame thuần (không đọc/ghi bảng) để test được
 không cần Iceberg: tests/test_gold.py.
@@ -122,8 +127,8 @@ FEATURES = [
                          bin_by_edges(F.col("amount"), AMOUNT_EDGES))),
     ("hour", "gio trong ngay (UTC)",
      lambda: F.coalesce(F.lpad(F.col("hour_of_day").cast("string"), 2, "0"), F.lit("missing"))),
-    ("age_band", "nhom tuoi chu the",
-     lambda: bin_by_edges(F.col("age"), [25, 35, 45, 55, 65, 75])),
+    # age_band (nhóm tuổi) đã BỎ: đặc trưng nhạy cảm (ngân hàng không được dùng tuổi làm lý do
+    # từ chối / cảnh báo), mà chỉ đóng góp AP 0,890 -> 0,885 trên validation (< 0,01 đặt trước).
     ("txn_count_1h", "so lan quet the trong 1 gio truoc",
      lambda: bin_counts(F.col("txn_count_1h"), [0, 1, 2, 3])),
     ("txn_count_24h", "so lan quet the trong 24 gio truoc",
@@ -463,3 +468,56 @@ def precision_at_k_daily(scored: DataFrame, k: int) -> dict:
             .groupBy("split").agg(F.avg("p").alias("p"))
             .collect())
     return {r["split"]: float(r["p"]) for r in rows}
+
+
+def precision_at_k_ceiling(scored: DataFrame, k: int) -> dict:
+    """Mức TRẦN của precision_at_k_daily: ngày chỉ có f vụ gian lận thì dù xếp hạng hoàn hảo,
+    top-k cũng chỉ đúng được min(f, k). Không có mức trần thì con số precision@k không đọc được
+    (TEST ~11 vụ/ngày -> precision@20 tối đa ~0,55). Theo split."""
+    rows = (scored.groupBy("split", F.to_date("event_time").alias("day"))
+            .agg(F.sum(F.col("is_fraud").cast("long")).alias("f"), F.count(F.lit(1)).alias("n"))
+            .select("split", (F.least("f", F.lit(k)) / F.least("n", F.lit(k))).alias("c"))
+            .groupBy("split").agg(F.avg("c").alias("c"))
+            .collect())
+    return {r["split"]: float(r["c"]) for r in rows}
+
+
+def card_level_metrics(alerted: DataFrame) -> dict:
+    """Đo theo THẺ, không theo giao dịch (Fraud Detection Handbook ch.4): ngân hàng khóa thẻ ngay
+    sau cảnh báo đúng đầu tiên, nên giao dịch gian lận thứ 5 của một thẻ đã bị khóa không còn là
+    "bắt thêm được". Đo theo giao dịch vì vậy thổi phồng recall khi gian lận dồn trên một thẻ.
+
+    Cần cột is_alert. Thẻ bị lộ = có >= 1 giao dịch gian lận trong split; phát hiện = có >= 1
+    giao dịch gian lận bị cảnh báo. Trả về theo split:
+      cards                     số thẻ bị lộ
+      card_recall               tỷ lệ thẻ bị lộ được phát hiện
+      frauds_before_alert_median  trung vị số giao dịch gian lận lọt qua TRƯỚC cảnh báo đầu tiên
+                                (chỉ tính thẻ được phát hiện; 0 = bắt ngay vụ đầu)
+      fraud_amount_lost_pct     % tiền gian lận mất trước khi thẻ bị phát hiện (thẻ không bị
+                                phát hiện: mất toàn bộ)
+    """
+    frauds = alerted.where(F.col("is_fraud") == 1).select(
+        "split", "card_token", "event_time", "amount", "is_alert")
+    first = (frauds.where("is_alert").groupBy("split", "card_token")
+             .agg(F.min("event_time").alias("first_alert")))
+    lost = F.col("first_alert").isNull() | (F.col("event_time") < F.col("first_alert"))
+    per_card = (frauds.join(first, ["split", "card_token"], "left")
+                .groupBy("split", "card_token")
+                .agg(F.max(F.col("first_alert").isNotNull().cast("int")).alias("detected"),
+                     F.sum(F.when(lost, 1).otherwise(0)).alias("before"),
+                     F.sum("amount").alias("amount"),
+                     F.sum(F.when(lost, F.col("amount")).otherwise(0.0)).alias("amount_lost")))
+    rows = (per_card.groupBy("split")
+            .agg(F.count(F.lit(1)).alias("cards"), F.sum("detected").alias("detected"),
+                 F.percentile_approx(F.when(F.col("detected") == 1, F.col("before")), 0.5)
+                 .alias("median_before"),
+                 F.sum("amount").alias("amount"), F.sum("amount_lost").alias("amount_lost"))
+            .collect())
+    return {r["split"]: {
+        "cards": int(r["cards"]),
+        "card_recall": r["detected"] / r["cards"] if r["cards"] else None,
+        "frauds_before_alert_median": (float(r["median_before"])
+                                       if r["median_before"] is not None else None),
+        "fraud_amount_lost_pct": (100.0 * r["amount_lost"] / r["amount"]
+                                  if r["amount"] else None),
+    } for r in rows}

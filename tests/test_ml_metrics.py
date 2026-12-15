@@ -19,3 +19,26 @@ def test_threshold_for_rate_and_prf():
     assert thr == 95.0 and sum(s >= thr for s in train) == 5
     m = prf_at([9.0, 8.0, 1.0, 0.5], [1, 0, 1, 0], threshold=5.0)
     assert (m["alerts"], m["tp"], m["precision"], m["recall"]) == (2, 1, 0.5, 0.5)
+
+
+def test_same_budget_and_same_recall():
+    from metrics import false_alerts_to_reach, prf_top_n
+    scores = [9.0, 8.0, 7.0, 6.0, 5.0]
+    labels = [1, 0, 1, 0, 1]
+    m = prf_top_n(scores, labels, 2)
+    assert (m["tp"], m["precision"], m["recall"]) == (1, 0.5, pytest.approx(1 / 3))
+    assert false_alerts_to_reach(scores, labels, 2) == 1      # cần đi qua 1 cảnh báo sai
+    assert false_alerts_to_reach(scores, labels, 3) == 2
+    assert false_alerts_to_reach(scores, labels, 4) is None   # chỉ có 3 vụ
+
+
+def test_card_metrics_matches_spark_definition():
+    # cùng dữ liệu với test_card_level_metrics (tests/test_gold.py)
+    from metrics import card_metrics
+    rows = [("A", 0, 100.0, 1, False), ("A", 1, 100.0, 1, False), ("A", 2, 100.0, 1, True),
+            ("A", 3, 100.0, 1, False), ("B", 0, 50.0, 1, True), ("C", 0, 250.0, 1, False),
+            ("D", 0, 999.0, 0, True)]
+    m = card_metrics(*zip(*rows))
+    assert m["cards"] == 3 and m["card_recall"] == pytest.approx(2 / 3)
+    assert m["frauds_before_alert_median"] == 0             # trung vị (cận dưới) của {0, 2}
+    assert m["fraud_amount_lost_pct"] == pytest.approx(100 * 450 / 700)

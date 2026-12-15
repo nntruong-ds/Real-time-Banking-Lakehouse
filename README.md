@@ -15,17 +15,37 @@ with **dbt** marts and cross-layer reconciliation tests, **Airflow 3** orchestra
 - **Explainable fraud scoring:** per-card point-in-time features and a WoE scorecard whose feature
   weights come from a logistic regression on the WoE columns (fitted with IRLS on Spark aggregates,
   wrong-sign features dropped). The alert threshold is chosen on a validation window carved from
-  the training period; evaluated out-of-time on the last 6 months of 2020
-  (precision 0.80 · recall 0.76 · average precision 0.84). Every alert carries human-readable reasons; a quality gate keeps a
-  worse model from being published.
+  the training period; evaluated out-of-time on the last 6 months of 2020. Every alert carries
+  human-readable reasons; a quality gate on the validation window keeps a worse model from being
+  published.
 - **Ops:** Iceberg compaction with before/after measurements, streaming latency p50/p95 measured
   end-to-end, every image version pinned, every container memory-limited, one-command health check.
 - **Optional single streaming job** (`--profile realtime1`): one Kafka read per micro-batch, writing
   Bronze / DLQ / Silver with insert-only `MERGE` on natural keys — exactly-once that survives a
   SIGKILL mid-batch and a full replay from a fresh checkpoint, with one JVM instead of two.
 - **Model monitoring:** PSI drift per feature and per month (catches the December-2020 holiday
-  shift hidden in the overall TEST figure), and an EBM challenger (interpret) compared at the same
-  alert budget: precision 0.97 · recall 0.82 · AP 0.96 vs the scorecard's 0.80 · 0.76 · 0.84.
+  shift hidden in the overall TEST figure) and an EBM challenger under a fair, pre-set protocol.
+
+### Fraud model at a glance
+
+Out-of-time TEST: 6 months, 555,719 transactions, 2,145 frauds on 218 cards. Full details,
+slices and limitations: **[model card](docs/model_card.md)**.
+
+| | Scorecard (champion) | EBM (challenger, same 2,097 alerts) |
+| --- | --- | --- |
+| Precision / recall | 0.785 / 0.768 | 0.897 / 0.877 |
+| Average Precision | 0.841 | 0.951 |
+| Compromised cards detected | 97.2% | 99.1% |
+| Fraud amount lost before detection | 7.4% | 3.8% |
+| False alerts at the champion's recall | 450 | 32 (−93%) |
+
+- **Honest evaluation:** time-based split, point-in-time features (unit-tested against leakage),
+  threshold and quality gate on a validation window, card-level metrics, precision@10/day reported
+  against its ceiling (0.652 of a possible 0.735).
+- **Measured iterations:** TEST AP 0.66 → 0.79 → 0.84 (24 h-spend feature, logistic weights on
+  WoE, validation-chosen threshold); age removed as a feature (costs 0.005 validation AP).
+- **Known weakness:** December precision drops to 0.54 (holiday spending looks like fraud bursts),
+  matching the drift alarm — see the model card.
 
 Quick start (Ubuntu, Docker, 16 GB RAM — details below in Vietnamese, steps 0–10):
 
@@ -48,7 +68,7 @@ Lakehouse xử lý giao dịch thẻ ngân hàng — vừa **batch** (nạp lị
 
 > **Trạng thái: đã xong Giai đoạn 5 — Dashboard Superset dạng code.** Dữ liệu là dataset giao dịch thẻ công khai **Sparkov** (Kaggle, ~1,85 triệu giao dịch, có nhãn gian lận).
 > Lịch sử 2019 → 06/2020 nạp bằng job batch; nửa cuối 2020 được phát lại qua Kafka như hệ thống thanh toán đang chạy.
-> Tầng Gold tính đặc trưng theo thẻ, chấm điểm bằng **scorecard WoE** học trên lịch sử; trên 6 tháng cuối 2020 mà scorecard chưa từng thấy đạt **precision 0,80 · recall 0,76** (Average Precision 0,84) — tăng dần qua các bản: Giai đoạn 3 đạt precision 0,62 · recall 0,62, Giai đoạn 5.1 đạt 0,71 · 0,71.
+> Tầng Gold tính đặc trưng theo thẻ, chấm điểm bằng **scorecard WoE** học trên lịch sử; trên 6 tháng cuối 2020 mà scorecard chưa từng thấy đạt **precision 0,79 · recall 0,77** (Average Precision 0,84) và phát hiện **97% số thẻ bị lộ** — tăng dần qua các bản: Giai đoạn 3 đạt precision 0,62 · recall 0,62, Giai đoạn 5.1 đạt 0,71 · 0,71, Giai đoạn 5.3 đạt 0,80 · 0,76 (5.6 bỏ đặc trưng tuổi: 0,785 · 0,768). Chi tiết: [model card](docs/model_card.md).
 > **dbt** dựng bảng báo cáo và chạy test đối soát giữa các tầng; **Airflow** lên lịch mọi job; job **bảo trì Iceberg** gộp file nhỏ và đo hiệu quả trước/sau.
 > **Superset** hiển thị dashboard (tiền gian lận chặn được, precision/recall/AUC, độ trễ streaming p50/p95, hàng đợi cảnh báo), dashboard lưu dạng YAML trong repo.
 
@@ -207,7 +227,7 @@ docker compose ps -a
 docker compose --profile jobs run --rm spark-tools
 ```
 
-**Kết quả đúng:** dòng cuối `48 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
+**Kết quả đúng:** dòng cuối `52 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
 
 | File test | Kiểm tra gì |
 | --- | --- |
@@ -350,9 +370,9 @@ Job chạy vài phút, in ra:
 1. Số giao dịch TRAIN / TEST và số vụ gian lận trong mỗi phần.
 2. Sức mạnh (IV) của từng đặc trưng — đặc trưng nào thực sự giúp phát hiện gian lận.
 3. Trọng số từng đặc trưng (hồi quy logistic trên WoE; 0 = bị bỏ vì trùng thông tin), tỷ lệ cảnh báo chọn trên VALIDATION, và **bảng đánh đổi precision ↔ recall trên TEST**.
-4. Kết quả cuối trên TEST: precision, recall, F1, ROC-AUC, **Average Precision** (diện tích dưới đường precision-recall, hợp với dữ liệu gian lận rất lệch) và **precision@20/ngày** (nếu mỗi ngày người duyệt chỉ xem 20 cảnh báo điểm cao nhất, bao nhiêu % là gian lận thật).
+4. Kết quả cuối trên TEST: precision, recall, F1, ROC-AUC, **Average Precision** (diện tích dưới đường precision-recall, hợp với dữ liệu gian lận rất lệch) và **precision@10/ngày** (nếu mỗi ngày người duyệt chỉ xem 10 cảnh báo điểm cao nhất, bao nhiêu % là gian lận thật) kèm **mức trần** của nó (ngày có ít hơn 10 vụ gian lận thì không thể đạt 1,0). Thêm một dòng **THEO THE**: tỷ lệ thẻ bị lộ được phát hiện, số giao dịch gian lận lọt qua trước cảnh báo đầu tiên, % tiền gian lận mất trước khi phát hiện.
 
-Nếu precision hoặc recall trên TEST dưới mức tối thiểu (`MIN_TEST_PRECISION`, `MIN_TEST_RECALL`, mặc định 0,5), job dừng với dòng `CONG CHAT LUONG ...` và **giữ nguyên** các bảng gold cũ.
+Nếu precision hoặc recall trên **VALIDATION** (2 tháng cuối TRAIN) dưới mức tối thiểu (`MIN_VALID_PRECISION`, `MIN_VALID_RECALL`, mặc định 0,5; tên cũ `MIN_TEST_*` vẫn nhận), job dừng với dòng `CONG CHAT LUONG ...` và **giữ nguyên** các bảng gold cũ. TEST chỉ để báo cáo.
 
 Rồi xem chi tiết bằng [`sql/check_gold.sql`](sql/check_gold.sql): kết quả lần chạy mới nhất (câu 2), đặc trưng mạnh nhất (câu 4), hàng đợi cảnh báo kèm lý do (câu 6), gian lận bị bỏ sót (câu 7).
 
@@ -379,14 +399,14 @@ Danh sách tag: giao diện Nessie http://localhost:19120.
 
 ### Challenger EBM (tùy chọn)
 
-So scorecard (champion) với một mô hình "glassbox" mạnh hơn — EBM, Explainable Boosting Machine — trên cùng đặc trưng, cùng tỷ lệ cảnh báo, cùng TEST:
+So scorecard (champion) với một mô hình "glassbox" mạnh hơn — EBM, Explainable Boosting Machine — trên cùng đặc trưng và cùng TEST. EBM học trên TRAIN trước 21/04/2020 và chọn ngưỡng trên validation; champion dùng đúng các cảnh báo đã xuất bản. Job so ở 3 điểm: cùng **số cảnh báo**, cùng **recall** (cần bao nhiêu cảnh báo sai), và ngưỡng riêng của EBM:
 
 ```bash
 docker compose --profile jobs build challenger      # lần đầu, image riêng có numpy / pandas / interpret
 docker compose --profile jobs run --rm challenger   # ~2 phút
 ```
 
-Kết quả ghi vào `gold.challenger_metrics` (champion và challenger mỗi lần chạy) và `gold.challenger_terms` (mức quan trọng từng thành phần, kể cả tương tác cặp như `hour_of_day & secs_since_prev`). Champion vẫn là scorecard; challenger cho biết còn bỏ ngỏ bao nhiêu.
+Kết quả ghi vào `gold.challenger_metrics` (champion và challenger mỗi lần chạy, cột `protocol` cho biết kiểu so; kèm metric theo thẻ) và `gold.challenger_terms` (mức quan trọng từng thành phần, kể cả tương tác cặp như `hour_of_day & secs_since_prev`). Champion vẫn là scorecard; challenger cho biết còn bỏ ngỏ bao nhiêu.
 
 ---
 
@@ -549,7 +569,8 @@ Real-time-Banking-Lakehouse/
 │       ├── gold.py                 # Đặc trưng theo thẻ, WoE, chấm điểm, precision/recall/AUC/AP
 │       ├── versioning.py           # Tag Nessie cho mỗi lần xuất bản Gold, giữ N tag gần nhất
 │       └── streaming.py            # Đọc Kafka, in tiến độ (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ)
-├── tests/                          # 52 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 2 unit test dbt + dữ liệu mẫu tự sinh
+├── tests/                          # 56 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 2 unit test dbt + dữ liệu mẫu tự sinh
+├── docs/model_card.md              # Model card: dữ liệu, cách đánh giá, kết quả, theo tháng / nhóm tuổi / danh mục, giới hạn
 ├── ml/                             # Challenger EBM (challenger_ebm.py) + thước đo Python thuần (metrics.py)
 ├── Makefile                        # Lệnh tắt: make help / up / test / demo / gold / dbt / reset
 ├── sql/                            # check_bronze / check_silver / check_gold / check_marts cho Trino
@@ -590,6 +611,8 @@ Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dư
 - [x] **Giai đoạn 5.3** — Trọng số scorecard bằng hồi quy logistic trên WoE, ngưỡng chọn trên tập validation: TEST precision 0,71 → 0,80, recall 0,71 → 0,76, AP 0,79 → 0,84
 - [x] **Giai đoạn 5.4** — Phiên bản hóa scorecard (tag Nessie mỗi lần chạy), dbt `on_table_exists: replace` + freshness + contract + unit test, `make demo` không cần Kaggle (CI chạy ở job `e2e`)
 - [x] **Giai đoạn 5.5 (Đợt 3)** — Job stream gộp exactly-once bằng MERGE (profile `realtime1`), drift PSI theo tháng, challenger EBM
+- [x] **Giai đoạn 5.6 (DS-1)** — So challenger công bằng (cùng số cảnh báo / cùng recall), cổng chất lượng đọc VALIDATION, metric theo thẻ, precision@10 kèm mức trần, bỏ đặc trưng tuổi, [model card](docs/model_card.md)
+- [ ] **DS-2** — Backtest theo tháng có độ trễ nhãn + khoảng tin cậy, ngưỡng theo chi phí, đưa EBM lên champion (chấm điểm trong Spark bằng bảng tra, giữ lý do cảnh báo), LightGBM làm mốc trần
 - [ ] Để sau, chỉ khi cần: đổi catalog Nessie sang Iceberg JDBC
 - [ ] **Giai đoạn 6** — CD (đẩy image lên GHCR), benchmark trước/sau bảo trì, hoàn thiện README
 

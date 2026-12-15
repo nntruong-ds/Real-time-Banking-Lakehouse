@@ -11,7 +11,7 @@ from pyspark.sql import functions as F
 
 import common.gold as gold
 from common.gold import (FEATURE_NAMES, _solve, add_bins, add_score_decile, apply_scorecard,
-                         average_precision,
+                         average_precision, card_level_metrics, precision_at_k_ceiling,
                          bin_by_edges, bin_counts, card_features, choose_threshold, evaluate,
                          feature_drift, fit_feature_weights, fit_logistic, information_values,
                          precision_at_k_daily, prf, roc_auc, thresholds_for_rates,
@@ -106,7 +106,7 @@ def test_apply_scorecard_sums_woe_and_explains(spark):
         {"feature": "hour", "bin": "23", "woe": 2.0},
         {"feature": "category_amount", "bin": "shopping_net|800-1000", "woe": 1.5},
         {"feature": "category_amount", "bin": "kids_pets|<20", "woe": -0.8},
-        {"feature": "age_band", "bin": "35-45", "woe": 0.1},
+        {"feature": "distance_band", "bin": "<25", "woe": 0.1},
         {"feature": "gap_since_prev", "bin": "first_txn", "woe": -0.2},
     ]
     got = {r.transaction_id: r for r in apply_scorecard(binned, scorecard).collect()}
@@ -114,8 +114,8 @@ def test_apply_scorecard_sums_woe_and_explains(spark):
     assert got["x"].score == pytest.approx(2.0 + 1.5 + 0.1 - 0.2)
     assert got["y"].score == pytest.approx(-0.8 + 0.1 - 0.2)
     assert got["x"].reasons == ["hour=23", "category_amount=shopping_net|800-1000",
-                                "age_band=35-45"]
-    assert got["y"].reasons == ["age_band=35-45"]       # chỉ giữ lý do có WoE dương
+                                "distance_band=<25"]
+    assert got["y"].reasons == ["distance_band=<25"]    # chỉ giữ lý do có WoE dương
 
 
 def test_apply_scorecard_with_weights(spark):
@@ -220,10 +220,10 @@ def test_precision_at_k_daily(spark):
 
 
 def test_quality_gate():
-    from gold_scoring import MIN_TEST_PRECISION, quality_gate
-    ok = {"precision": MIN_TEST_PRECISION + 0.1, "recall": 0.9}
+    from gold_scoring import MIN_VALID_PRECISION, quality_gate
+    ok = {"precision": MIN_VALID_PRECISION + 0.1, "recall": 0.9}
     assert quality_gate(ok) == []
-    assert quality_gate(None) == []              # chưa có TEST -> không chặn
+    assert quality_gate(None) == []              # không có dòng để xét -> không chặn
     bad = quality_gate({"precision": 0.1, "recall": 0.2})
     assert len(bad) == 2 and "precision" in bad[0] and "recall" in bad[1]
 
@@ -281,3 +281,36 @@ def test_add_score_decile(spark):
     df = spark.createDataFrame([(0.5,), (3.0,), (99.0,)], "score double")
     got = [r.bin_score_decile for r in add_score_decile(df, [1.0, 2.0]).collect()]
     assert got == ["d01", "d03", "d03"]
+
+
+def test_precision_at_k_ceiling(spark):
+    d1, d2 = datetime(2020, 7, 1, 10), datetime(2020, 7, 2, 10)
+    rows = ([("test", d1, 0.0, 1)] * 1 + [("test", d1, 0.0, 0)] * 9      # ngày 1: 1 vụ / 10 gd
+            + [("test", d2, 0.0, 1)] * 3 + [("test", d2, 0.0, 0)] * 1)   # ngày 2: 3 vụ / 4 gd
+    df = spark.createDataFrame(rows,
+                               "split string, event_time timestamp, score double, is_fraud int")
+    # k = 2: ngày 1 tối đa 1/2, ngày 2 tối đa 2/2 -> trần trung bình 0.75
+    assert precision_at_k_ceiling(df, 2)["test"] == pytest.approx(0.75)
+    # k = 5: ngày 1 tối đa 1/5, ngày 2 chỉ có 4 gd -> 3/4
+    assert precision_at_k_ceiling(df, 5)["test"] == pytest.approx((0.2 + 0.75) / 2)
+
+
+def test_card_level_metrics(spark):
+    t = [datetime(2020, 7, 1, h) for h in range(6)]
+    rows = [  # (split, card, time, amount, is_fraud, is_alert)
+        ("test", "A", t[0], 100.0, 1, False),     # thẻ A: lọt 2 vụ rồi mới bị cảnh báo
+        ("test", "A", t[1], 100.0, 1, False),
+        ("test", "A", t[2], 100.0, 1, True),
+        ("test", "A", t[3], 100.0, 1, False),     # sau cảnh báo: không tính là mất
+        ("test", "B", t[0], 50.0, 1, True),       # thẻ B: bắt ngay vụ đầu
+        ("test", "C", t[0], 250.0, 1, False),     # thẻ C: không bị phát hiện -> mất trọn
+        ("test", "D", t[0], 999.0, 0, True),      # thẻ D: không gian lận -> không tính
+    ]
+    df = spark.createDataFrame(rows, "split string, card_token string, event_time timestamp, "
+                                     "amount double, is_fraud int, is_alert boolean")
+    m = card_level_metrics(df)["test"]
+    assert m["cards"] == 3
+    assert m["card_recall"] == pytest.approx(2 / 3)
+    assert m["frauds_before_alert_median"] in (0.0, 2.0)     # trung vị của {2, 0}
+    # mất: A 200 + C 250 = 450 trên tổng 700
+    assert m["fraud_amount_lost_pct"] == pytest.approx(100 * 450 / 700)

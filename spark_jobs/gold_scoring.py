@@ -9,7 +9,7 @@ Spark job Gold — đặc trưng theo thẻ + chấm điểm gian lận (scoreca
         │  train_scorecard() + fit_feature_weights(): học WoE + trọng số trên TOÀN BỘ TRAIN
         │  apply_scorecard(): điểm = Σ trọng số × WoE, lý do cho MỌI giao dịch
         │  đo precision/recall/AUC/AP trên TEST ở đúng tỷ lệ cảnh báo đã chọn
-        │  CỔNG CHẤT LƯỢNG: TEST dưới ngưỡng tối thiểu -> KHÔNG ghi đè 3 bảng dưới, job báo lỗi
+        │  CỔNG CHẤT LƯỢNG: VALIDATION dưới mức tối thiểu -> KHÔNG ghi đè 3 bảng dưới, job báo lỗi
         ▼
     lakehouse.gold.transaction_features   mọi giao dịch: đặc trưng, điểm, lý do, có cảnh báo không
     lakehouse.gold.scorecard              bảng điểm: (đặc trưng, ô) -> WoE, IV, trọng số, points
@@ -40,7 +40,7 @@ from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURE_NAMES, FEATURES, PSI
                          add_bins, add_score_decile, apply_scorecard,
                          average_precision, card_features, choose_threshold, evaluate,
                          feature_drift, fit_feature_weights, information_values,
-                         precision_at_k_daily,
+                         card_level_metrics, precision_at_k_ceiling, precision_at_k_daily,
                          roc_auc, scorecard_with_weights, thresholds_for_rates,
                          train_scorecard, with_split, woe_columns)
 from common.tables import SILVER_TABLE
@@ -52,6 +52,7 @@ SCORECARD_TABLE = f"{GOLD_NS}.scorecard"
 ALERTS_TABLE = f"{GOLD_NS}.fraud_alerts"
 METRICS_TABLE = f"{GOLD_NS}.model_metrics"
 DRIFT_TABLE = f"{GOLD_NS}.feature_drift"
+CARD_COLS = ["card_recall", "frauds_before_alert_median", "fraud_amount_lost_pct"]
 SCORECARD_COLS = ["feature", "bin", "n_total", "n_fraud", "fraud_rate", "woe", "iv",
                   "weight", "points", "run_id"]
 
@@ -59,11 +60,15 @@ SCORECARD_COLS = ["feature", "bin", "n_total", "n_fraud", "fraud_rate", "woe", "
 SPLIT_TIME = os.getenv("SPLIT_TIME", "2020-06-21 12:14:00")
 # 2 tháng cuối TRAIN làm VALIDATION để chọn tỷ lệ cảnh báo (ngưỡng)
 VALID_START = os.getenv("VALID_START", "2020-04-21 00:00:00")
-# Cổng chất lượng: cùng mức với dbt_project.yml -> vars (min_precision, min_recall)
-MIN_TEST_PRECISION = float(os.getenv("MIN_TEST_PRECISION", "0.5"))
-MIN_TEST_RECALL = float(os.getenv("MIN_TEST_RECALL", "0.5"))
-# Số cảnh báo người duyệt xem được mỗi ngày (cho precision@k)
-REVIEW_PER_DAY = int(os.getenv("REVIEW_PER_DAY", "20"))
+# Cổng chất lượng đọc VALIDATION (không đọc TEST: lúc xuất bản thật chưa có nhãn của tương lai;
+# TEST chỉ để báo cáo). Cùng mức với dbt_project.yml -> vars (min_precision, min_recall).
+# MIN_TEST_* là tên cũ, vẫn nhận để không hỏng cấu hình có sẵn.
+MIN_VALID_PRECISION = float(os.getenv("MIN_VALID_PRECISION",
+                                      os.getenv("MIN_TEST_PRECISION", "0.5")))
+MIN_VALID_RECALL = float(os.getenv("MIN_VALID_RECALL", os.getenv("MIN_TEST_RECALL", "0.5")))
+# Số cảnh báo người duyệt xem được mỗi ngày (cho precision@k). Scorecard phát ~10 cảnh báo/ngày
+# trên TEST, nên k = 10 mới là ràng buộc thật (k = 20 thì gần như mọi cảnh báo đều nằm trong top-k).
+REVIEW_PER_DAY = int(os.getenv("REVIEW_PER_DAY", "10"))
 # Tag Nessie cho mỗi lần xuất bản; giữ GOLD_TAG_KEEP tag gần nhất (0 = không gắn tag)
 NESSIE_API = os.getenv("NESSIE_API", "http://nessie:19120/api/v2")
 GOLD_TAG_KEEP = int(os.getenv("GOLD_TAG_KEEP", "10"))
@@ -90,6 +95,10 @@ METRICS_SCHEMA = T.StructType([
     T.StructField("k_per_day", T.IntegerType()),
     T.StructField("published", T.BooleanType()),
     T.StructField("nessie_tag", T.StringType()),
+    T.StructField("precision_at_k_max", T.DoubleType()),
+    T.StructField("card_recall", T.DoubleType()),
+    T.StructField("frauds_before_alert_median", T.DoubleType()),
+    T.StructField("fraud_amount_lost_pct", T.DoubleType()),
 ])
 
 CREATE_METRICS = f"""
@@ -99,13 +108,16 @@ CREATE TABLE IF NOT EXISTS {METRICS_TABLE} (
     tp BIGINT, fp BIGINT, fn BIGINT, precision DOUBLE, recall DOUBLE, f1 DOUBLE,
     roc_auc DOUBLE, is_chosen BOOLEAN,
     average_precision DOUBLE, precision_at_k DOUBLE, k_per_day INT, published BOOLEAN,
-    nessie_tag STRING
+    nessie_tag STRING, precision_at_k_max DOUBLE, card_recall DOUBLE,
+    frauds_before_alert_median DOUBLE, fraud_amount_lost_pct DOUBLE
 ) USING iceberg
 """
 # Cột thêm sau khi bảng đã có (bảng tạo từ phiên bản trước): tự ALTER TABLE, không mất lịch sử
 METRICS_ADDED_COLS = [("average_precision", "DOUBLE"), ("precision_at_k", "DOUBLE"),
                       ("k_per_day", "INT"), ("published", "BOOLEAN"),
-                      ("nessie_tag", "STRING")]
+                      ("nessie_tag", "STRING"), ("precision_at_k_max", "DOUBLE"),
+                      ("card_recall", "DOUBLE"), ("frauds_before_alert_median", "DOUBLE"),
+                      ("fraud_amount_lost_pct", "DOUBLE")]
 
 
 def log(msg: str) -> None:
@@ -146,15 +158,16 @@ def ensure_metrics_table(spark) -> None:
         spark.sql(f"ALTER TABLE {METRICS_TABLE} ADD COLUMNS ({', '.join(missing)})")
 
 
-def quality_gate(test_chosen) -> list:
-    """Các lý do KHÔNG được xuất bản kết quả (rỗng = đạt). Chưa có TEST thì không chặn."""
-    if not test_chosen:
+def quality_gate(chosen) -> list:
+    """Các lý do KHÔNG được xuất bản kết quả (rỗng = đạt), xét trên dòng VALIDATION ở tỷ lệ cảnh
+    báo đã chọn. Không có dòng nào để xét thì không chặn."""
+    if not chosen:
         return []
     fails = []
-    if test_chosen["precision"] < MIN_TEST_PRECISION:
-        fails.append(f"precision {test_chosen['precision']:.3f} < {MIN_TEST_PRECISION}")
-    if test_chosen["recall"] < MIN_TEST_RECALL:
-        fails.append(f"recall {test_chosen['recall']:.3f} < {MIN_TEST_RECALL}")
+    if chosen["precision"] < MIN_VALID_PRECISION:
+        fails.append(f"precision {chosen['precision']:.3f} < {MIN_VALID_PRECISION}")
+    if chosen["recall"] < MIN_VALID_RECALL:
+        fails.append(f"recall {chosen['recall']:.3f} < {MIN_VALID_RECALL}")
     return fails
 
 
@@ -211,7 +224,7 @@ def main():
     in_valid = F.col("event_time") >= F.to_timestamp(F.lit(VALID_START))
     tv = train.withColumn("split", F.when(in_valid, "valid").otherwise("fit"))
     n_valid_fraud = tv.where("split = 'valid'").agg(F.sum("is_fraud")).first()[0] or 0
-    metrics_v, aucs_v, aps_v, p_at_k_v = [], {}, {}, {}
+    metrics_v, aucs_v, aps_v, p_at_k_v, p_max_v = [], {}, {}, {}, {}
     if n_valid_fraud:
         rows_v, weights_v = learn(tv.where("split = 'fit'"))
         scored_v = apply_scorecard(tv, rows_v, weights_v).persist(StorageLevel.DISK_ONLY)
@@ -219,6 +232,7 @@ def main():
             scored_v.where("split = 'fit'"), ALERT_RATES)) if m["split"] == "valid"]
         aucs_v, aps_v = roc_auc(scored_v), average_precision(scored_v)
         p_at_k_v = precision_at_k_daily(scored_v, REVIEW_PER_DAY)
+        p_max_v = precision_at_k_ceiling(scored_v, REVIEW_PER_DAY)
         scored_v.unpersist()
         chosen_rate = choose_threshold(metrics_v, split="valid")["target_alert_rate"]
         log(f"Ty le canh bao chon tren VALIDATION (tu {VALID_START}, F1 cao nhat): "
@@ -245,6 +259,7 @@ def main():
     aucs = roc_auc(scored)
     aps = average_precision(scored)
     p_at_k = precision_at_k_daily(scored, REVIEW_PER_DAY)
+    p_max = precision_at_k_ceiling(scored, REVIEW_PER_DAY)
     if chosen_rate is None:
         chosen_rate = choose_threshold(metrics)["target_alert_rate"]
     chosen = next(m for m in metrics
@@ -261,12 +276,19 @@ def main():
                 f"{m['f1']:>6.3f}  {m['threshold']:.3f}{mark}")
     test_chosen = next((m for m in metrics
                         if m["split"] == "test" and m["target_alert_rate"] == chosen_rate), None)
+    gate_row = next((m for m in metrics_v if m["target_alert_rate"] == chosen_rate), chosen)
+
+    # Đo theo THẺ ở ngưỡng đã chọn (train / test của mô hình cuối)
+    final = (scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
+             .withColumn("run_id", F.lit(run_id)))      # điểm này do lần chạy / scorecard nào
+    cards = card_level_metrics(final)
 
     # 5. Cổng chất lượng: không đạt thì chỉ ghi lịch sử, giữ nguyên bảng gold cũ ------
     #    model_metrics: dòng train / test của mô hình cuối + dòng valid (mô hình dùng chọn ngưỡng)
     aucs.update({k: v for k, v in aucs_v.items() if k == "valid"})
     aps.update({k: v for k, v in aps_v.items() if k == "valid"})
     p_at_k.update({k: v for k, v in p_at_k_v.items() if k == "valid"})
+    p_max.update({k: v for k, v in p_max_v.items() if k == "valid"})
 
     def record_metrics(published: bool, nessie_tag: str = None) -> None:
         ensure_metrics_table(spark)
@@ -276,23 +298,24 @@ def main():
                  m["recall"], m["f1"], aucs.get(m["split"]),
                  m["target_alert_rate"] == chosen_rate,
                  aps.get(m["split"]), p_at_k.get(m["split"]), REVIEW_PER_DAY, published,
-                 nessie_tag)
+                 nessie_tag, p_max.get(m["split"]))
+                + (tuple(cards.get(m["split"], {}).get(c) for c in CARD_COLS)
+                   if m["target_alert_rate"] == chosen_rate else (None,) * len(CARD_COLS))
                 for m in metrics + metrics_v]
         spark.createDataFrame(rows, METRICS_SCHEMA).writeTo(METRICS_TABLE).append()
 
-    fails = quality_gate(test_chosen)
+    fails = quality_gate(gate_row)
     if fails:
         record_metrics(published=False)
         scored.unpersist()
         binned.unpersist()
         spark.stop()
-        raise SystemExit(f"[gold] CONG CHAT LUONG: {'; '.join(fails)} tren TEST -> GIU NGUYEN "
+        raise SystemExit(f"[gold] CONG CHAT LUONG: {'; '.join(fails)} tren "
+                         f"{gate_row['split'].upper()} -> GIU NGUYEN "
                          f"cac bang gold cu, khong ghi de (run_id {run_id[:8]} van ghi vao "
                          f"{METRICS_TABLE}).")
 
     # 6. Ghi bảng Gold -----------------------------------------------------------
-    final = (scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
-             .withColumn("run_id", F.lit(run_id)))      # điểm này do lần chạy / scorecard nào
     keep = (["transaction_id", "card_token", "card_last4", "merchant", "category", "amount",
              "age", "distance_km", "event_time", "is_fraud", "ingest_source", "split"]
             + FEATURE_COLS + ["score", "is_alert", "reasons", "run_id"])
@@ -338,9 +361,16 @@ def main():
         log(f"   F1 {test_chosen['f1']:.3f} | ROC-AUC {auc:.3f}" if auc is not None
             else f"   F1 {test_chosen['f1']:.3f}")
         if aps.get("test") is not None:
+            pk, pk_max = p_at_k.get("test", 0.0), p_max.get("test")
             log(f"   Average Precision {aps['test']:.3f} | precision@{REVIEW_PER_DAY}/ngay "
-                f"{p_at_k.get('test', 0):.3f} "
+                f"{pk:.3f} / tran {pk_max:.3f} = {pk / pk_max:.0%} muc tran "
                 f"(duyet {REVIEW_PER_DAY} canh bao diem cao nhat moi ngay)")
+        c = cards.get("test")
+        if c and c["frauds_before_alert_median"] is not None:
+            log(f"   THEO THE: phat hien {c['card_recall']:.1%} trong {c['cards']:,} the bi lo | "
+                f"trung vi {c['frauds_before_alert_median']:.0f} giao dich gian lan lot qua "
+                f"truoc canh bao dau | mat {c['fraud_amount_lost_pct']:.1f}% tien gian lan "
+                "truoc khi the bi phat hien")
     else:
         log("Chua co du lieu TEST (producer chua phat fraudTest?) -> chi co ket qua TRAIN.")
     log(f"Da ghi {FEATURES_TABLE}, {ALERTS_TABLE}, {SCORECARD_TABLE}, {METRICS_TABLE} "
