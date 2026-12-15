@@ -4,8 +4,14 @@ import sys
 import pytest
 
 HERE = os.path.dirname(__file__)
-for sub in ("../spark_jobs", "../data_generator", "../ml", "."):
-    sys.path.insert(0, os.path.abspath(os.path.join(HERE, sub)))
+PATHS = [os.path.abspath(os.path.join(HERE, sub))
+         for sub in ("../spark_jobs", "../data_generator", "../ml", ".")]
+for p in PATHS:
+    sys.path.insert(0, p)
+# Python worker của Spark (chạy UDF, vd. chấm điểm EBM) là tiến trình riêng, không thấy sys.path ở
+# trên: phải có trong PYTHONPATH trước khi tạo SparkSession. Image Spark đã đặt sẵn, CI thì không.
+os.environ["PYTHONPATH"] = os.pathsep.join(
+    PATHS + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p])
 
 
 @pytest.fixture(scope="session")
