@@ -1,11 +1,13 @@
 """
-3 DAG điều phối lakehouse — MỘT file duy nhất để chép được vào thư mục dags của BẤT KỲ
+4 DAG điều phối lakehouse — MỘT file duy nhất để chép được vào thư mục dags của BẤT KỲ
 Airflow nào (Airflow 2.4+ hoặc 3.x, Airflow riêng của dự án hay Airflow có sẵn trên máy).
 
     lakehouse_daily        hằng ngày 02:00 UTC : gold_scoring -> dbt_build
     lakehouse_backfill     chạy tay            : 18 task, mỗi task nạp một tháng fraudTrain
     lakehouse_maintenance  Chủ nhật 03:00 UTC  : pause_streams -> compact_tables -> resume_streams
                                                 -> nessie_gc (dọn file không còn commit nào dùng)
+    lakehouse_model_review Thứ 7 04:00 UTC     : backtest_scorecard -> challenger (học EBM +
+                                                LightGBM, backtest, luật thăng hạng champion)
 
 Mỗi task chạy trong MỘT CONTAINER RIÊNG (DockerOperator), dùng đúng image mà docker compose
 dùng: Airflow chỉ điều phối (khi nào chạy, thứ tự, chạy lại khi lỗi), việc nặng do container
@@ -46,6 +48,7 @@ if not os.path.isabs(PROJECT_DIR):
 SPARK_IMAGE = os.environ.get("SPARK_IMAGE", "lakehouse-spark:3.5.9-iceberg1.10.0")
 DBT_IMAGE = os.environ.get("DBT_IMAGE", "lakehouse-dbt:1.11.16")
 NESSIE_GC_IMAGE = os.environ.get("NESSIE_GC_IMAGE", "ghcr.io/projectnessie/nessie-gc:0.108.8")
+CHALLENGER_IMAGE = os.environ.get("CHALLENGER_IMAGE", "lakehouse-challenger:0.7.3")
 # Giữ lại lịch sử (time travel) bao lâu: file chỉ còn được commit CŨ HƠN mốc này dùng thì bị xóa
 NESSIE_GC_CUTOFF = os.environ.get("NESSIE_GC_CUTOFF", "P7D")
 SPARK_POOL = os.environ.get("LAKEHOUSE_SPARK_POOL", "default_pool")
@@ -101,6 +104,26 @@ def spark_kwargs(with_datasets: bool = False) -> dict:
 def spark_job(task_id: str, script: str, *args: str) -> DockerOperator:
     return DockerOperator(task_id=task_id, command=spark_submit(script, *args),
                           **spark_kwargs())
+
+
+def backtest_job(task_id: str = "backtest_scorecard") -> DockerOperator:
+    """Backtest scorecard theo tháng (spark_jobs/gold_backtest.py), cần thêm thư mục ml/."""
+    kw = spark_kwargs()
+    kw["mounts"] = kw["mounts"] + [_bind("ml", "/opt/app/ml")]
+    return DockerOperator(task_id=task_id, command=spark_submit("gold_backtest.py"), **kw)
+
+
+def challenger_job(task_id: str = "challenger") -> DockerOperator:
+    """Challenger EBM + LightGBM, backtest EBM, luật thăng hạng (ml/challenger_ebm.py). Dùng 3 GB
+    như một job Spark nên xếp hàng chung pool Spark."""
+    return DockerOperator(
+        task_id=task_id, image=CHALLENGER_IMAGE,
+        mounts=[_bind("ml", "/opt/app/ml"), _bind("spark_jobs/common", "/opt/app/common")],
+        environment={"AWS_ACCESS_KEY_ID": os.environ.get("S3_ACCESS_KEY", "admin")},
+        private_environment={"AWS_SECRET_ACCESS_KEY": os.environ.get("S3_SECRET_KEY",
+                                                                     "password")},
+        network_mode=NETWORK, docker_url=DOCKER_URL, mount_tmp_dir=False,
+        auto_remove="force", mem_limit="3g", pool=SPARK_POOL)
 
 
 def dbt_job(task_id: str, command: str = "build") -> DockerOperator:
@@ -272,3 +295,18 @@ with DAG(
     gc = nessie_gc_job()
     pause_streams() >> compact >> resume_streams() >> gc
     compact >> gc
+
+
+with DAG(
+    dag_id="lakehouse_model_review",
+    description="Backtest scorecard, hoc challenger EBM + LightGBM, luat thang hang champion",
+    schedule="0 4 * * 6",                  # Thứ 7, trước bảo trì Chủ nhật
+    start_date=START,
+    catchup=False,
+    max_active_runs=1,
+    tags=["lakehouse", "model"],
+):
+    # Luật thăng hạng cần backtest của CẢ HAI mô hình trên cùng các tháng: scorecard trước, EBM
+    # trong challenger. EBM đạt luật -> gold.model_registry 'champion' -> lakehouse_daily lần sau
+    # chấm điểm bằng EBM.
+    backtest_job() >> challenger_job()

@@ -392,6 +392,25 @@ services:
     restart: "no"
     mem_limit: 3g
 
+  # Backtest scorecard theo từng tháng (DS-2): nhãn về trễ 7 ngày, khoảng tin cậy bootstrap.
+  #   docker compose --profile jobs run --rm backtest     -> lakehouse.gold.backtest_metrics
+  backtest:
+    <<: *spark
+    container_name: backtest
+    profiles: [jobs]
+    entrypoint: ["spark-submit", "--master", "local[2]", "--driver-memory", "2g",
+                 "--name", "gold_backtest", "/opt/app/spark_jobs/gold_backtest.py"]
+    command: []
+    volumes:
+      - ./spark_jobs:/opt/app/spark_jobs:ro
+      - ./ml:/opt/app/ml:ro                   # thước đo + bootstrap dùng chung với challenger
+      - ./docker/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    depends_on:
+      nessie:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 3g
+
   # Bảo trì Iceberg (Giai đoạn 4): gộp file nhỏ, đo số file + thời gian truy vấn trước/sau.
   #   docker compose --profile jobs run --rm maintenance
   maintenance:
@@ -446,6 +465,7 @@ services:
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:-password}
     volumes:
       - ./ml:/opt/app/ml:ro
+      - ./spark_jobs/common:/opt/app/common:ro   # chấm điểm EBM bằng bảng tra (dùng chung với Spark)
     depends_on:
       nessie:
         condition: service_healthy

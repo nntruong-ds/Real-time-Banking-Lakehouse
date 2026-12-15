@@ -42,3 +42,20 @@ def test_card_metrics_matches_spark_definition():
     assert m["cards"] == 3 and m["card_recall"] == pytest.approx(2 / 3)
     assert m["frauds_before_alert_median"] == 0             # trung vị (cận dưới) của {0, 2}
     assert m["fraud_amount_lost_pct"] == pytest.approx(100 * 450 / 700)
+
+
+def test_bootstrap_ap_ci_card_blocks():
+    from metrics import average_precision, bootstrap_ap_ci
+    # 40 thẻ: thẻ chẵn có 1 gian lận điểm cao, thẻ lẻ chỉ có giao dịch thường
+    cards, scores, labels = [], [], []
+    for c in range(40):
+        for j in range(5):
+            cards.append(c)
+            fraud = c % 2 == 0 and j == 0
+            labels.append(1 if fraud else 0)
+            scores.append((10.0 if fraud else 1.0) + (j * 0.01 if not fraud else 0) + c * 1e-3)
+    lo, hi = bootstrap_ap_ci(cards, scores, labels, n_boot=50)
+    point = average_precision(scores, labels)
+    assert lo <= point <= hi and 0.0 <= lo <= hi <= 1.0
+    # cùng seed -> cùng kết quả (tái lập được)
+    assert bootstrap_ap_ci(cards, scores, labels, n_boot=50) == (lo, hi)

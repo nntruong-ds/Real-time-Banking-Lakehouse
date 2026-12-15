@@ -46,7 +46,7 @@ from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
 # Tỷ lệ cảnh báo (trên tổng số giao dịch) dùng để dò ngưỡng: 0.25% ... 5%
-ALERT_RATES = [0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05]
+ALERT_RATES = [0.001, 0.0025, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075, 0.1]
 
 SILVER_INPUT_COLS = ["transaction_id", "card_token", "card_last4", "merchant", "category",
                      "amount", "age", "distance_km", "event_time", "is_fraud", "ingest_source"]
@@ -380,14 +380,17 @@ def thresholds_for_rates(scored_train: DataFrame, rates: list = None) -> list:
 
 
 def evaluate(scored: DataFrame, thresholds: list) -> list:
-    """Ma trận nhầm lẫn + precision/recall/F1 cho mỗi (split, ngưỡng) trong MỘT lần quét."""
+    """Ma trận nhầm lẫn + precision/recall/F1 + số TIỀN gian lận bắt được / bỏ sót cho mỗi
+    (split, ngưỡng) trong MỘT lần quét."""
     fraud = F.col("is_fraud") == 1
     aggs = []
     for i, (_, thr) in enumerate(thresholds):
         alert = F.col("score") >= F.lit(thr)
         aggs += [F.sum(F.when(alert & fraud, 1).otherwise(0)).alias(f"tp{i}"),
                  F.sum(F.when(alert & ~fraud, 1).otherwise(0)).alias(f"fp{i}"),
-                 F.sum(F.when(~alert & fraud, 1).otherwise(0)).alias(f"fn{i}")]
+                 F.sum(F.when(~alert & fraud, 1).otherwise(0)).alias(f"fn{i}"),
+                 F.sum(F.when(alert & fraud, F.col("amount")).otherwise(0.0)).alias(f"tpa{i}"),
+                 F.sum(F.when(~alert & fraud, F.col("amount")).otherwise(0.0)).alias(f"fna{i}")]
     rows = scored.groupBy("split").agg(F.count(F.lit(1)).alias("n"), *aggs).collect()
 
     out = []
@@ -399,17 +402,33 @@ def evaluate(scored: DataFrame, thresholds: list) -> list:
                         "threshold": float(thr), "n": int(row["n"]), "alerts": tp + fp,
                         "alert_rate": (tp + fp) / row["n"] if row["n"] else 0.0,
                         "tp": tp, "fp": fp, "fn": fn,
-                        "precision": precision, "recall": recall, "f1": f1})
+                        "precision": precision, "recall": recall, "f1": f1,
+                        "caught_amount": float(row[f"tpa{i}"] or 0.0),
+                        "missed_amount": float(row[f"fna{i}"] or 0.0)})
     return sorted(out, key=lambda m: (m["split"], m["target_alert_rate"]))
 
 
-def choose_threshold(metrics: list, split: str = "train") -> dict:
-    """Ngưỡng có F1 cao nhất trên `split` (train hoặc valid; không bao giờ chọn bằng TEST)."""
+def expected_cost(m: dict, review_cost: float) -> float:
+    """Chi phí kỳ vọng ở một ngưỡng: tiền gian lận BỎ SÓT (ngân hàng chịu) + mỗi cảnh báo tốn
+    review_cost (thời gian người duyệt, làm phiền khách). Cảnh báo đúng cũng phải duyệt."""
+    return m["missed_amount"] + review_cost * m["alerts"]
+
+
+def choose_threshold(metrics: list, split: str = "train", rule: str = "f1",
+                     review_cost: float = None) -> dict:
+    """Chọn ngưỡng trên `split` (train hoặc valid; không bao giờ chọn bằng TEST).
+
+    rule = "f1"  : F1 cao nhất (cân bằng precision / recall, không quan tâm số tiền)
+    rule = "cost": chi phí kỳ vọng thấp nhất (expected_cost) — cách ngân hàng thật chọn: một vụ
+                   gian lận 1.000 USD bị bỏ sót đắt hơn nhiều so với một vụ 5 USD.
+    Hòa nhau thì chọn tỷ lệ cảnh báo thấp hơn (ít việc cho người duyệt hơn)."""
     if split == "test":
         raise ValueError("Khong duoc chon nguong bang TEST")
     rows = [m for m in metrics if m["split"] == split]
     if not rows:
         raise ValueError(f"Khong co du lieu {split} de chon nguong")
+    if rule == "cost":
+        return min(rows, key=lambda m: (expected_cost(m, review_cost), m["target_alert_rate"]))
     return max(rows, key=lambda m: (m["f1"], -m["target_alert_rate"]))
 
 

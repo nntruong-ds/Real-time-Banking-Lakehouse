@@ -186,14 +186,32 @@ def test_prf_and_choose_threshold():
     assert choose_threshold(metrics)["threshold"] == 2.0     # không bao giờ chọn bằng TEST
 
 
+def test_choose_threshold_by_cost():
+    from common.gold import expected_cost
+    m = [{"split": "valid", "target_alert_rate": 0.005, "f1": 0.8, "alerts": 100,
+          "missed_amount": 5000.0},
+         {"split": "valid", "target_alert_rate": 0.02, "f1": 0.3, "alerts": 400,
+          "missed_amount": 500.0}]
+    assert expected_cost(m[0], 10) == 6000.0 and expected_cost(m[1], 10) == 4500.0
+    assert choose_threshold(m, "valid")["target_alert_rate"] == 0.005                 # F1
+    assert choose_threshold(m, "valid", "cost", 10)["target_alert_rate"] == 0.02      # rẻ hơn
+    # duyệt đắt (50 USD/cảnh báo) -> ít cảnh báo lại rẻ hơn
+    assert choose_threshold(m, "valid", "cost", 50)["target_alert_rate"] == 0.005
+
+
 def test_evaluate_and_auc(spark):
     df = spark.createDataFrame(
         [("test", 3.0, 1), ("test", 2.0, 0), ("test", 1.0, 1), ("test", 0.0, 0),
          ("perfect", 9.0, 1), ("perfect", 1.0, 0), ("ties", 5.0, 1), ("ties", 5.0, 0)],
         "split string, score double, is_fraud int")
-    m = {(x["split"], x["threshold"]): x for x in evaluate(df, [(0.5, 1.5)])}
+    # số tiền: vụ gian lận điểm 3.0 = 10 USD (bị cảnh báo), vụ điểm 1.0 = 30 USD (bỏ sót)
+    amount = (F.when(F.col("score") == 3.0, 10.0).when(F.col("score") == 1.0, 30.0)
+              .otherwise(1.0))
+    m = {(x["split"], x["threshold"]): x
+         for x in evaluate(df.withColumn("amount", amount), [(0.5, 1.5)])}
     t = m[("test", 1.5)]
     assert (t["tp"], t["fp"], t["fn"], t["alerts"], t["n"]) == (1, 1, 1, 2, 4)
+    assert (t["caught_amount"], t["missed_amount"]) == (10.0, 30.0)
     assert (t["precision"], t["recall"]) == (0.5, 0.5)
 
     auc = roc_auc(df)

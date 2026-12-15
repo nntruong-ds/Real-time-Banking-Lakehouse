@@ -1,8 +1,15 @@
-# Model card — card-fraud scorecard (champion) and EBM (challenger)
+# Model card — card-fraud EBM (champion) and WoE scorecard (fallback)
 
 Format follows *Model Cards for Model Reporting* (Mitchell et al., 2019). Numbers below come from a
-full run on the Sparkov dataset (gold run `46d1c12a`, challenger run `d0e9f715`); every run writes
-the same figures to `gold.model_metrics` and `gold.challenger_metrics`.
+full run on the Sparkov dataset; every run writes the same figures to `gold.model_metrics`,
+`gold.challenger_metrics`, `gold.backtest_metrics` and `gold.model_registry`.
+
+**Update (DS-2).** The Explainable Boosting Machine passed the promotion rule fixed before the
+comparison and is now the **champion**: the gold job scores every transaction with it inside Spark,
+from exported lookup tables, with per-alert reason codes. The WoE scorecard is still trained every
+run and stays as the fallback. Sections below first describe the original scorecard evaluation
+(gold run `46d1c12a`, challenger run `d0e9f715`), then the promotion and the EBM in production
+(challenger run `d80b0a5b`, gold run `25e08f8d`).
 
 ## Model details
 
@@ -12,7 +19,7 @@ the same figures to `gold.model_metrics` and `gold.challenger_metrics`.
 | Code | [`spark_jobs/common/gold.py`](../spark_jobs/common/gold.py), [`spark_jobs/gold_scoring.py`](../spark_jobs/gold_scoring.py) | [`ml/challenger_ebm.py`](../ml/challenger_ebm.py) |
 | Output | Score, alert flag, top-3 reason codes per transaction (e.g. `hour=23`, `category_amount=shopping_net\|800-1000`) | Score per transaction; term importances in `gold.challenger_terms` |
 | Versioning | Every published run is a Nessie tag `gold-<time>-<run_id>` (whole lakehouse snapshot); `run_id` on every scored row | Run history in `gold.challenger_metrics` |
-| Status | **In production in the pipeline** | Benchmark only — not yet promoted |
+| Status | Champion until DS-2, now **fallback** (trained every run) | **Champion** since DS-2 (promoted by rule, see below) |
 
 ## Intended use
 
@@ -80,8 +87,11 @@ published alerts.
 | Own threshold chosen on validation: alerts / precision / recall | — | 1,619 / 0.986 / 0.744 |
 
 Strongest EBM terms: amount, category, amount × category, 24 h spend, 24 h count, hour of day,
-hour × time since previous transaction. Promotion of the EBM is planned (export its lookup tables
-so it is scored inside Spark with per-alert reason codes); until then the scorecard stays champion.
+hour × time since previous transaction.
+
+**Ceiling: LightGBM** (black box, same features, same sampling, same protocol): at the same 2,097
+alerts precision / recall 0.900 / 0.880, AP 0.950, cards detected 99.1% — the same as the EBM
+(0.897 / 0.877, AP 0.951). Keeping the model explainable costs essentially nothing here.
 
 ## Slices (champion, TEST)
 
@@ -112,6 +122,81 @@ those 65+, because spending behaviour correlates with age.
 Weak categories: `personal_care`, `kids_pets`, `food_dining` and `misc_pos` have recall below 0.41
 (small, low-value frauds); `gas_transport` and `shopping_net` are caught best (recall 0.88–0.92).
 
+## Backtest (monthly, 7-day label delay)
+
+For each month July–December 2020 both models are retrained only on data available a week before
+the month starts (labels arrive late), the scorecard picks its threshold on the preceding two
+months, and AP is reported with a 95% confidence interval from a card-block bootstrap (cards are
+resampled with all their transactions, because frauds cluster on a card).
+
+| Month | Scorecard AP [95% CI] | EBM AP [95% CI] | Scorecard precision / recall |
+| --- | --- | --- | --- |
+| 2020-07 | 0.818 [0.761, 0.858] | 0.941 [0.903, 0.963] | 0.773 / 0.754 |
+| 2020-08 | 0.875 [0.837, 0.908] | 0.956 [0.933, 0.972] | 0.856 / 0.786 |
+| 2020-09 | 0.893 [0.847, 0.929] | 0.965 [0.941, 0.981] | 0.861 / 0.803 |
+| 2020-10 | 0.862 [0.813, 0.906] | 0.959 [0.935, 0.979] | 0.849 / 0.747 |
+| 2020-11 | 0.851 [0.803, 0.902] | 0.962 [0.938, 0.982] | 0.833 / 0.765 |
+| 2020-12 | 0.778 [0.687, 0.841] | 0.921 [0.878, 0.959] | **0.464** / 0.795 |
+| **Mean** | **0.846** | **0.951** | |
+
+Even retrained every month, the scorecard's December precision falls to 0.46: the holiday shift is
+a property of the data, not of an old model.
+
+## Promotion rule (fixed before the comparison)
+
+The challenger job promotes the EBM to champion only if all four hold:
+
+1. The exported lookup tables reproduce `interpret`'s scores — max difference **2.1 × 10⁻¹⁴**.
+2. At its own validation-chosen threshold it passes the quality gate (precision, recall ≥ 0.5) —
+   validation precision 0.987, recall 0.793.
+3. Backtest AP above the scorecard in ≥ 5 of 6 months — **6 of 6**.
+4. Mean backtest AP gain ≥ 0.02 — **+0.105**.
+
+## EBM in production (TEST, out-of-time, gold job scoring in Spark)
+
+The EBM used in production was trained on data before 2020-04-21; its threshold was chosen on the
+validation window from out-of-sample scores. The gold job's numbers match the challenger's exactly,
+which confirms the Spark lookup-table scoring end to end.
+
+| Metric | EBM (champion) | Scorecard (previous champion) |
+| --- | --- | --- |
+| Alerts | 1,619 (~8 per day) | 2,097 (~11 per day) |
+| Precision / recall / F1 | **0.986** / 0.744 / 0.848 | 0.785 / 0.768 / 0.777 |
+| Average Precision / ROC-AUC | **0.951** / 0.999 | 0.841 / 0.996 |
+| Precision@10 per day (ceiling 0.735) | 0.702 = **96%** of ceiling | 0.652 = 89% |
+| Compromised cards detected | 97.2% | 97.2% |
+| Fraud amount lost before detection | 8.2% | 7.4% |
+
+Example reason codes: `amount=923-941`, `amount_sum_24h=4,706-5,197`, `txn_count_1h=>=4.5`.
+
+| Month | EBM precision | EBM recall | | Age group | EBM recall | EBM false-positive rate |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2020-07 | 0.987 | 0.732 | | < 25 | 0.843 | 0.0087% |
+| 2020-08 | 0.989 | 0.677 | | 25–44 | 0.683 | 0.0056% |
+| 2020-09 | 0.993 | 0.797 | | 45–64 | 0.759 | 0.0022% |
+| 2020-10 | 0.983 | 0.771 | | 65+ | 0.800 | 0.0022% |
+| 2020-11 | 0.983 | 0.789 | | | | |
+| **2020-12** | **0.978** | 0.698 | | | | |
+
+The EBM keeps its precision through December (the scorecard drops to 0.54) and its false-positive
+rates are about 20× lower than the scorecard's in every age group; the gap between groups remains
+(25–44 vs 65+ about 2.5×) and recall is lowest for customers aged 25–44.
+
+## Threshold and cost
+
+Each run also records an expected cost per candidate threshold: missed fraud amount + an assumed
+**USD 10 per alert** reviewed (`REVIEW_COST`; an assumption, not a measured figure).
+
+| Operating point (EBM, TEST) | Alerts | Missed fraud | Expected cost |
+| --- | --- | --- | --- |
+| Current: F1-chosen on validation (0.5% of TRAIN) | 1,619 | USD 216,497 | USD 232,687 |
+| Cost-optimal (0.75%) | 3,102 (~16/day) | USD 21,628 | **USD 52,648 (−77%)** |
+| Scorecard at its F1 threshold (offline measurement, scorecard fitted before 2020-04-21) | 2,135 | USD 160,294 | USD 181,644 |
+
+The F1 threshold is deliberately conservative (~8 alerts/day). With review capacity for ~16
+alerts/day, `THRESHOLD_RULE=cost` would cut expected loss by about three quarters; the choice
+depends on analyst capacity, so the default stays F1.
+
 ## Monitoring
 
 - PSI per feature and per month (`gold.feature_drift`), dbt warning above 0.25.
@@ -129,4 +214,9 @@ Weak categories: `personal_care`, `kids_pets`, `food_dining` and `misc_pos` have
 - **Seasonality**: precision halves in December; a monthly retrain or a seasonal feature is needed.
 - **Fairness**: false-positive rate differs about 3× across age groups without age as an input; this
   should be monitored and, for real use, reviewed with compliance.
-- The challenger lacks per-alert reason codes until it is exported to lookup tables.
+- ~~The challenger lacks per-alert reason codes until it is exported to lookup tables.~~
+  Done in DS-2: the EBM is exported to lookup tables and scored in Spark with reason codes.
+- The production EBM was trained on data up to 2020-04-21 (the validation window is held out to
+  choose its threshold); the weekly `lakehouse_model_review` DAG retrains and re-evaluates it.
+- Promotion compares the EBM against the scorecard backtest; a future EBM candidate is compared
+  against the same baseline, not yet against the current EBM champion.

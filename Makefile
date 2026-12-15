@@ -1,6 +1,6 @@
 # Lệnh tắt cho các việc hay làm. Mỗi lệnh chỉ gọi docker compose / script có sẵn (xem README).
 #   make help
-.PHONY: help up down test demo backfill gold dbt maintenance challenger gc check lint reset
+.PHONY: help up down test demo backfill gold dbt maintenance backtest challenger gc check lint reset
 
 help:           ## Liệt kê các lệnh
 	@grep -E '^[a-z]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-12s %s\n", $$1, $$2}'
@@ -28,6 +28,9 @@ dbt:            ## dbt build: mart + test đối soát + unit test + contract
 
 maintenance:    ## Gộp file nhỏ Iceberg (tắt realtime trước)
 	docker compose --profile jobs run --rm maintenance
+
+backtest:       ## Backtest scorecard theo tháng (nhãn trễ 7 ngày, CI bootstrap)
+	docker compose --profile jobs run --rm backtest
 
 challenger:     ## Challenger EBM so với scorecard trên TEST
 	docker compose --profile jobs run --rm challenger

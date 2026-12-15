@@ -29,7 +29,11 @@ def test_dags_import_and_structure(monkeypatch):
     bag = DagBag(dag_folder=str(DAGS), include_examples=False) if _is_v2() else \
         DagBag(dag_folder=str(DAGS))
     assert bag.import_errors == {}
-    assert set(bag.dags) == {"lakehouse_daily", "lakehouse_backfill", "lakehouse_maintenance"}
+    assert set(bag.dags) == {"lakehouse_daily", "lakehouse_backfill", "lakehouse_maintenance",
+                             "lakehouse_model_review"}
+    review = bag.dags["lakehouse_model_review"]
+    assert review.get_task("challenger").upstream_task_ids == {"backtest_scorecard"}
+    assert {m["Target"] for m in review.get_task("backtest_scorecard").mounts} >= {"/opt/app/ml"}
 
     daily = bag.dags["lakehouse_daily"]
     assert daily.get_task("dbt_build").upstream_task_ids == {"gold_scoring"}

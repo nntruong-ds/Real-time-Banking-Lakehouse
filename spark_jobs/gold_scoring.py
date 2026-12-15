@@ -39,10 +39,12 @@ from pyspark.sql import types as T
 from common.gold import (ALERT_RATES, FEATURE_COLS, FEATURE_NAMES, FEATURES, PSI_WARN,
                          add_bins, add_score_decile, apply_scorecard,
                          average_precision, card_features, choose_threshold, evaluate,
+                         expected_cost,
                          feature_drift, fit_feature_weights, information_values,
                          card_level_metrics, precision_at_k_ceiling, precision_at_k_daily,
                          roc_auc, scorecard_with_weights, thresholds_for_rates,
                          train_scorecard, with_split, woe_columns)
+from common.ebm_scoring import EbmModel
 from common.tables import SILVER_TABLE
 from common.versioning import create_tag, prune_tags, tag_name
 
@@ -52,6 +54,10 @@ SCORECARD_TABLE = f"{GOLD_NS}.scorecard"
 ALERTS_TABLE = f"{GOLD_NS}.fraud_alerts"
 METRICS_TABLE = f"{GOLD_NS}.model_metrics"
 DRIFT_TABLE = f"{GOLD_NS}.feature_drift"
+REGISTRY_TABLE = f"{GOLD_NS}.model_registry"
+# Đặc trưng thô mà EBM dùng (xem ml/challenger_ebm.py FEATURES); đều có sẵn sau card_features()
+EBM_INPUTS = ["amount", "category", "hour_of_day", "distance_km", "txn_count_1h", "txn_count_24h",
+              "amount_sum_24h", "card_avg_amount_30d", "amount_ratio_30d", "secs_since_prev"]
 CARD_COLS = ["card_recall", "frauds_before_alert_median", "fraud_amount_lost_pct"]
 SCORECARD_COLS = ["feature", "bin", "n_total", "n_fraud", "fraud_rate", "woe", "iv",
                   "weight", "points", "run_id"]
@@ -69,6 +75,13 @@ MIN_VALID_RECALL = float(os.getenv("MIN_VALID_RECALL", os.getenv("MIN_TEST_RECAL
 # Số cảnh báo người duyệt xem được mỗi ngày (cho precision@k). Scorecard phát ~10 cảnh báo/ngày
 # trên TEST, nên k = 10 mới là ràng buộc thật (k = 20 thì gần như mọi cảnh báo đều nằm trong top-k).
 REVIEW_PER_DAY = int(os.getenv("REVIEW_PER_DAY", "10"))
+# Cách chọn ngưỡng trên VALIDATION: "f1" (mặc định) hoặc "cost" (chi phí kỳ vọng thấp nhất =
+# tiền gian lận bỏ sót + REVIEW_COST USD mỗi cảnh báo). Đo trên dữ liệu thật: với 10 USD/lần
+# duyệt, "cost" giảm chi phí ~45% nhưng cần gấp ~4 lần số cảnh báo (precision ~0,25, trượt cổng
+# precision 0,5) -> mặc định giữ "f1" cho vừa năng lực duyệt ~11 cảnh báo/ngày; job luôn in và
+# lưu đường chi phí để thấy đánh đổi. REVIEW_COST là GIẢ ĐỊNH, đổi theo thực tế.
+THRESHOLD_RULE = os.getenv("THRESHOLD_RULE", "f1")
+REVIEW_COST = float(os.getenv("REVIEW_COST", "10"))
 # Tag Nessie cho mỗi lần xuất bản; giữ GOLD_TAG_KEEP tag gần nhất (0 = không gắn tag)
 NESSIE_API = os.getenv("NESSIE_API", "http://nessie:19120/api/v2")
 GOLD_TAG_KEEP = int(os.getenv("GOLD_TAG_KEEP", "10"))
@@ -99,6 +112,11 @@ METRICS_SCHEMA = T.StructType([
     T.StructField("card_recall", T.DoubleType()),
     T.StructField("frauds_before_alert_median", T.DoubleType()),
     T.StructField("fraud_amount_lost_pct", T.DoubleType()),
+    T.StructField("caught_amount", T.DoubleType()),
+    T.StructField("missed_amount", T.DoubleType()),
+    T.StructField("expected_cost", T.DoubleType()),
+    T.StructField("review_cost", T.DoubleType()),
+    T.StructField("model_type", T.StringType()),
 ])
 
 CREATE_METRICS = f"""
@@ -109,7 +127,9 @@ CREATE TABLE IF NOT EXISTS {METRICS_TABLE} (
     roc_auc DOUBLE, is_chosen BOOLEAN,
     average_precision DOUBLE, precision_at_k DOUBLE, k_per_day INT, published BOOLEAN,
     nessie_tag STRING, precision_at_k_max DOUBLE, card_recall DOUBLE,
-    frauds_before_alert_median DOUBLE, fraud_amount_lost_pct DOUBLE
+    frauds_before_alert_median DOUBLE, fraud_amount_lost_pct DOUBLE,
+    caught_amount DOUBLE, missed_amount DOUBLE, expected_cost DOUBLE, review_cost DOUBLE,
+    model_type STRING
 ) USING iceberg
 """
 # Cột thêm sau khi bảng đã có (bảng tạo từ phiên bản trước): tự ALTER TABLE, không mất lịch sử
@@ -117,7 +137,9 @@ METRICS_ADDED_COLS = [("average_precision", "DOUBLE"), ("precision_at_k", "DOUBL
                       ("k_per_day", "INT"), ("published", "BOOLEAN"),
                       ("nessie_tag", "STRING"), ("precision_at_k_max", "DOUBLE"),
                       ("card_recall", "DOUBLE"), ("frauds_before_alert_median", "DOUBLE"),
-                      ("fraud_amount_lost_pct", "DOUBLE")]
+                      ("fraud_amount_lost_pct", "DOUBLE"), ("caught_amount", "DOUBLE"),
+                      ("missed_amount", "DOUBLE"), ("expected_cost", "DOUBLE"),
+                      ("review_cost", "DOUBLE"), ("model_type", "STRING")]
 
 
 def log(msg: str) -> None:
@@ -188,6 +210,33 @@ def publish_tag(run_time: datetime, run_id: str):
     return name
 
 
+def load_champion(spark):
+    """Dòng mới nhất có status = 'champion' trong gold.model_registry (EBM đã qua luật thăng hạng
+    của ml/challenger_ebm.py), hoặc None -> dùng scorecard."""
+    if not spark.catalog.tableExists(REGISTRY_TABLE):
+        return None
+    return (spark.table(REGISTRY_TABLE).where("status = 'champion'")
+            .orderBy(F.desc("created_at")).first())
+
+
+def score_with_ebm(df, model_json: str):
+    """Thay cột score / reasons bằng điểm EBM chấm từ bảng tra (Python thuần, không cần numpy).
+    Python UDF chậm hơn biểu thức Spark nhưng chỉ một lần quét (~1-2 phút cho 1,85 triệu dòng)."""
+    model = EbmModel.from_json(model_json)
+    out = T.StructType([T.StructField("score", T.DoubleType()),
+                        T.StructField("reasons", T.ArrayType(T.StringType()))])
+
+    @F.udf(out)
+    def ebm(row):
+        score, reasons = model.score_and_reasons(row.asDict())
+        return score, reasons
+
+    return (df.withColumn("_ebm", ebm(F.struct(*EBM_INPUTS)))
+            .withColumn("score", F.col("_ebm.score"))
+            .withColumn("reasons", F.col("_ebm.reasons"))
+            .drop("_ebm"))
+
+
 def learn(df) -> tuple:
     """WoE + trọng số đặc trưng học trên df. Trả về (dòng scorecard, {đặc trưng: trọng số})."""
     rows = train_scorecard(df).collect()
@@ -234,9 +283,18 @@ def main():
         p_at_k_v = precision_at_k_daily(scored_v, REVIEW_PER_DAY)
         p_max_v = precision_at_k_ceiling(scored_v, REVIEW_PER_DAY)
         scored_v.unpersist()
-        chosen_rate = choose_threshold(metrics_v, split="valid")["target_alert_rate"]
-        log(f"Ty le canh bao chon tren VALIDATION (tu {VALID_START}, F1 cao nhat): "
+        chosen_rate = choose_threshold(metrics_v, "valid", THRESHOLD_RULE,
+                                       REVIEW_COST)["target_alert_rate"]
+        log(f"Ty le canh bao chon tren VALIDATION (tu {VALID_START}, luat {THRESHOLD_RULE}): "
             f"{chosen_rate:.2%}")
+        # Đánh đổi chi phí (luôn in, kể cả khi luật là f1): REVIEW_COST USD mỗi cảnh báo
+        best_cost = choose_threshold(metrics_v, "valid", "cost", REVIEW_COST)
+        cur = next(m for m in metrics_v if m["target_alert_rate"] == chosen_rate)
+        log(f"Chi phi tren VALIDATION ({REVIEW_COST:g} USD/canh bao + tien gian lan bo sot): "
+            f"nguong dang chon {expected_cost(cur, REVIEW_COST):,.0f} USD "
+            f"({cur['alerts']:,} canh bao) | toi uu chi phi o ty le "
+            f"{best_cost['target_alert_rate']:.2%}: "
+            f"{expected_cost(best_cost, REVIEW_COST):,.0f} USD ({best_cost['alerts']:,} canh bao)")
     else:
         chosen_rate = None
         log(f"VALIDATION (tu {VALID_START}) khong co gian lan -> chon nguong tren TRAIN")
@@ -261,11 +319,41 @@ def main():
     p_at_k = precision_at_k_daily(scored, REVIEW_PER_DAY)
     p_max = precision_at_k_ceiling(scored, REVIEW_PER_DAY)
     if chosen_rate is None:
-        chosen_rate = choose_threshold(metrics)["target_alert_rate"]
+        chosen_rate = choose_threshold(metrics, "train", THRESHOLD_RULE,
+                                       REVIEW_COST)["target_alert_rate"]
     chosen = next(m for m in metrics
                   if m["split"] == "train" and m["target_alert_rate"] == chosen_rate)
     threshold = chosen["threshold"]
     log(f"Nguong: score >= {threshold:.3f} (canh bao ~{chosen['alert_rate']:.2%} giao dich train)")
+
+    # 4b. EBM đã được thăng hạng -> chấm điểm bằng EBM (scorecard vẫn học và lưu làm dự phòng)
+    champ_model, model_type = load_champion(spark), "scorecard"
+    if champ_model is not None:
+        model_type = "ebm"
+        log(f"CHAMPION = EBM (model_id {champ_model['model_id'][:8]}, hoc den "
+            f"{champ_model['trained_until']:%Y-%m-%d}, nguong chon tren validation "
+            f"{champ_model['threshold']:.3f} ~ ty le {champ_model['alert_rate']:.2%})")
+        scored.unpersist()
+        in_valid = (F.col("split") == "train") & (F.col("event_time") >= F.to_timestamp(
+            F.lit(VALID_START)))
+        scored = (score_with_ebm(scored, champ_model["model_json"])
+                  .withColumn("split", F.when(in_valid, "valid").otherwise(F.col("split")))
+                  .persist(StorageLevel.DISK_ONLY))
+        chosen_rate, threshold = champ_model["alert_rate"], champ_model["threshold"]
+        grid = thresholds_for_rates(scored.where("split = 'train'"), ALERT_RATES)
+        all_m = evaluate(scored, [(r, t) for r, t in grid if r != chosen_rate]
+                         + [(chosen_rate, threshold)])
+        metrics = [m for m in all_m if m["split"] != "valid"]
+        metrics_v = [m for m in all_m if m["split"] == "valid"]
+        aucs, aps = roc_auc(scored), average_precision(scored)
+        p_at_k = precision_at_k_daily(scored, REVIEW_PER_DAY)
+        p_max = precision_at_k_ceiling(scored, REVIEW_PER_DAY)
+        aucs_v, aps_v, p_at_k_v, p_max_v = aucs, aps, p_at_k, p_max
+        chosen = next(m for m in metrics
+                      if m["split"] == "train" and m["target_alert_rate"] == chosen_rate)
+        # ghi lại về 'train' cho bảng gold (giữ nguyên giá trị split train / test của bảng)
+        scored = scored.withColumn("split", F.when(F.col("split") == "valid", "train")
+                                   .otherwise(F.col("split")))
 
     log("Bang danh doi tren TEST (du lieu scorecard CHUA TUNG thay):")
     log(f"   {'canh bao':>9} {'precision':>10} {'recall':>8} {'F1':>6}  nguong")
@@ -280,7 +368,8 @@ def main():
 
     # Đo theo THẺ ở ngưỡng đã chọn (train / test của mô hình cuối)
     final = (scored.withColumn("is_alert", F.col("score") >= F.lit(threshold))
-             .withColumn("run_id", F.lit(run_id)))      # điểm này do lần chạy / scorecard nào
+             .withColumn("run_id", F.lit(run_id))       # điểm này do lần chạy / mô hình nào
+             .withColumn("model_type", F.lit(model_type)))
     cards = card_level_metrics(final)
 
     # 5. Cổng chất lượng: không đạt thì chỉ ghi lịch sử, giữ nguyên bảng gold cũ ------
@@ -301,6 +390,8 @@ def main():
                  nessie_tag, p_max.get(m["split"]))
                 + (tuple(cards.get(m["split"], {}).get(c) for c in CARD_COLS)
                    if m["target_alert_rate"] == chosen_rate else (None,) * len(CARD_COLS))
+                + (m["caught_amount"], m["missed_amount"], expected_cost(m, REVIEW_COST),
+                   REVIEW_COST, model_type)
                 for m in metrics + metrics_v]
         spark.createDataFrame(rows, METRICS_SCHEMA).writeTo(METRICS_TABLE).append()
 
@@ -318,11 +409,11 @@ def main():
     # 6. Ghi bảng Gold -----------------------------------------------------------
     keep = (["transaction_id", "card_token", "card_last4", "merchant", "category", "amount",
              "age", "distance_km", "event_time", "is_fraud", "ingest_source", "split"]
-            + FEATURE_COLS + ["score", "is_alert", "reasons", "run_id"])
+            + FEATURE_COLS + ["score", "is_alert", "reasons", "run_id", "model_type"])
     replace_table(spark, final.select(*keep), FEATURES_TABLE)
     replace_table(spark, final.where("is_alert").select(
         "transaction_id", "card_token", "card_last4", "event_time", "merchant", "category",
-        "amount", "score", "reasons", "is_fraud", "split", "run_id"), ALERTS_TABLE)
+        "amount", "score", "reasons", "is_fraud", "split", "run_id", "model_type"), ALERTS_TABLE)
     # Drift: phân phối dữ liệu mới (TEST, từng tháng) còn giống dữ liệu đã học (TRAIN) không?
     deciles = scored.where("split = 'train'").approxQuantile(
         "score", [i / 10 for i in range(1, 10)], 1e-3)

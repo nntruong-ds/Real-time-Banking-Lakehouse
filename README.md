@@ -31,13 +31,21 @@ with **dbt** marts and cross-layer reconciliation tests, **Airflow 3** orchestra
 Out-of-time TEST: 6 months, 555,719 transactions, 2,145 frauds on 218 cards. Full details,
 slices and limitations: **[model card](docs/model_card.md)**.
 
-| | Scorecard (champion) | EBM (challenger, same 2,097 alerts) |
-| --- | --- | --- |
-| Precision / recall | 0.785 / 0.768 | 0.897 / 0.877 |
-| Average Precision | 0.841 | 0.951 |
-| Compromised cards detected | 97.2% | 99.1% |
-| Fraud amount lost before detection | 7.4% | 3.8% |
-| False alerts at the champion's recall | 450 | 32 (−93%) |
+**Champion: Explainable Boosting Machine**, promoted over the original WoE scorecard by a rule
+fixed before the comparison (monthly backtest with 7-day label delay: EBM wins 6 of 6 months,
+mean AP 0.951 vs 0.846), exported to lookup tables and scored inside Spark with per-alert reason
+codes (`amount=923-941`, `amount_sum_24h=4,706-5,197`, `txn_count_1h=>=4.5`).
+
+| Head-to-head at the same 2,097 alerts | Scorecard | EBM | LightGBM (black-box ceiling) |
+| --- | --- | --- | --- |
+| Precision / recall | 0.785 / 0.768 | 0.897 / 0.877 | 0.900 / 0.880 |
+| Average Precision | 0.841 | 0.951 | 0.950 |
+| Compromised cards detected | 97.2% | 99.1% | 99.1% |
+| Fraud amount lost before detection | 7.4% | 3.8% | 3.5% |
+| False alerts at the scorecard's recall | 450 | 32 (−93%) | 40 |
+
+EBM in production (its own validation-chosen threshold, ~8 alerts/day): precision 0.986, recall
+0.744, December precision 0.978 (scorecard: 0.537).
 
 - **Honest evaluation:** time-based split, point-in-time features (unit-tested against leakage),
   threshold and quality gate on a validation window, card-level metrics, precision@10/day reported
@@ -45,7 +53,10 @@ slices and limitations: **[model card](docs/model_card.md)**.
 - **Measured iterations:** TEST AP 0.66 → 0.79 → 0.84 (24 h-spend feature, logistic weights on
   WoE, validation-chosen threshold); age removed as a feature (costs 0.005 validation AP).
 - **Known weakness:** December precision drops to 0.54 (holiday spending looks like fraud bursts),
-  matching the drift alarm — see the model card.
+  matching the drift alarm — see the model card. *(Fixed by the EBM champion: 0.978.)*
+- **Cost trade-off:** at an assumed USD 10 per review, a cost-optimal EBM threshold (~16
+  alerts/day instead of ~8) cuts expected loss on TEST by 77% (USD 233k → 53k); the default stays
+  F1 because it depends on analyst capacity.
 
 Quick start (Ubuntu, Docker, 16 GB RAM — details below in Vietnamese, steps 0–10):
 
@@ -227,7 +238,7 @@ docker compose ps -a
 docker compose --profile jobs run --rm spark-tools
 ```
 
-**Kết quả đúng:** dòng cuối `52 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
+**Kết quả đúng:** dòng cuối `59 passed, 1 skipped` (test DAG Airflow chỉ chạy ở nơi có cài Airflow, như CI).
 
 | File test | Kiểm tra gì |
 | --- | --- |
@@ -374,6 +385,10 @@ Job chạy vài phút, in ra:
 
 Nếu precision hoặc recall trên **VALIDATION** (2 tháng cuối TRAIN) dưới mức tối thiểu (`MIN_VALID_PRECISION`, `MIN_VALID_RECALL`, mặc định 0,5; tên cũ `MIN_TEST_*` vẫn nhận), job dừng với dòng `CONG CHAT LUONG ...` và **giữ nguyên** các bảng gold cũ. TEST chỉ để báo cáo.
 
+Job in thêm dòng `Chi phi tren VALIDATION ...`: chi phí kỳ vọng (tiền gian lận bỏ sót + `REVIEW_COST` USD mỗi cảnh báo, mặc định 10 — là giả định) ở ngưỡng đang chọn và ở ngưỡng rẻ nhất. Muốn chọn ngưỡng theo chi phí thay vì F1: `docker compose --profile jobs run --rm -e THRESHOLD_RULE=cost -e REVIEW_COST=10 gold` (sẽ có nhiều cảnh báo hơn; precision có thể dưới cổng 0,5 — hạ `MIN_VALID_PRECISION` nếu chấp nhận).
+
+Khi trong `gold.model_registry` có mô hình EBM `status = 'champion'` (xem mục Challenger bên dưới), job in `CHAMPION = EBM ...` và chấm điểm mọi giao dịch bằng EBM; scorecard vẫn được học và lưu làm dự phòng. Cột `model_type` (`ebm` / `scorecard`) ở `transaction_features`, `fraud_alerts`, `model_metrics` cho biết điểm do mô hình nào sinh ra.
+
 Rồi xem chi tiết bằng [`sql/check_gold.sql`](sql/check_gold.sql): kết quả lần chạy mới nhất (câu 2), đặc trưng mạnh nhất (câu 4), hàng đợi cảnh báo kèm lý do (câu 6), gian lận bị bỏ sót (câu 7).
 
 | Bảng | Chứa gì |
@@ -383,6 +398,8 @@ Rồi xem chi tiết bằng [`sql/check_gold.sql`](sql/check_gold.sql): kết qu
 | `gold.fraud_alerts` | Các giao dịch bị cảnh báo — hàng đợi cho người duyệt (kèm `run_id`) |
 | `gold.model_metrics` | Precision/recall/F1/ROC-AUC/Average Precision/precision@k mỗi lần chạy, kể cả lần bị cổng chất lượng chặn (giữ lịch sử để so sánh); `nessie_tag` = tag Nessie của lần xuất bản |
 | `gold.feature_drift` | PSI từng đặc trưng và điểm gian lận: TRAIN so với cả TEST và với từng tháng của TEST (log in `CANH BAO DRIFT` khi PSI > 0,25) |
+| `gold.backtest_metrics` | Backtest theo tháng (scorecard và EBM): AP + khoảng tin cậy 95%, precision/recall, tỷ lệ thẻ phát hiện |
+| `gold.model_registry` | Mô hình EBM đã xuất (bảng tra JSON), ngưỡng, kết quả validation/backtest, `status` = `champion` / `candidate` và lý do |
 
 Chạy lại bao nhiêu lần cũng được: 3 bảng đầu được thay nguyên khối trong một commit Iceberg, `model_metrics` thêm dòng mới.
 
@@ -407,6 +424,17 @@ docker compose --profile jobs run --rm challenger   # ~2 phút
 ```
 
 Kết quả ghi vào `gold.challenger_metrics` (champion và challenger mỗi lần chạy, cột `protocol` cho biết kiểu so; kèm metric theo thẻ) và `gold.challenger_terms` (mức quan trọng từng thành phần, kể cả tương tác cặp như `hour_of_day & secs_since_prev`). Champion vẫn là scorecard; challenger cho biết còn bỏ ngỏ bao nhiêu.
+
+**Backtest và thăng hạng (DS-2).** Thứ tự đầy đủ:
+
+```bash
+docker compose --profile jobs run --rm backtest      # backtest scorecard 6 tháng (~12 phút)
+docker compose --profile jobs build challenger       # lần đầu / khi Dockerfile đổi (có LightGBM)
+docker compose --profile jobs run --rm challenger    # EBM + LightGBM, backtest EBM, xuất bảng tra, luật thăng hạng (~16 phút)
+docker compose --profile jobs run --rm gold          # nếu EBM vừa thành champion: chấm điểm bằng EBM
+```
+
+Challenger so thêm **LightGBM** (mốc trần hộp đen) cùng giao thức, backtest EBM trên đúng 6 tháng của scorecard, xuất EBM thành bảng tra JSON và kiểm tra khớp điểm với `interpret`, rồi áp luật đặt trước: (1) bảng tra lệch < 1e-9, (2) validation qua cổng chất lượng, (3) backtest thắng ≥ 5/6 tháng, (4) AP trung bình hơn ≥ 0,02. Đạt cả 4 → `gold.model_registry` ghi `status = 'champion'` và log in `LUAT THANG HANG -> CHAMPION`; không đạt → `candidate` kèm lý do. Muốn quay về scorecard: đổi `status` của dòng champion sang `retired` (vd qua Trino: `UPDATE iceberg.gold.model_registry SET status = 'retired' WHERE status = 'champion'`) rồi chạy lại `gold`. Bỏ backtest để chạy nhanh: `-e CHALLENGER_BACKTEST=0`.
 
 ---
 
@@ -439,6 +467,7 @@ docker compose --profile airflow up -d               # đợi ~1 phút, mở htt
 | `lakehouse_daily` | 02:00 UTC hằng ngày | `gold_scoring` → `dbt_build` → `dbt_freshness` (cảnh báo nếu Bronze/Silver/Gold lâu không có dữ liệu mới) |
 | `lakehouse_backfill` | chạy tay | 18 task, mỗi task nạp một tháng của fraudTrain (chạy lại không trùng) |
 | `lakehouse_maintenance` | 03:00 UTC Chủ nhật | `pause_streams` (dừng stream, đợi mẻ dở xong) → `compact_tables` (gộp file nhỏ, ghi `ops.maintenance_log`) → `resume_streams` (luôn chạy) → `nessie_gc` (xóa file cũ) |
+| `lakehouse_model_review` | 04:00 UTC thứ 7 | `backtest_scorecard` → `challenger` (học lại EBM + LightGBM, backtest, luật thăng hạng; lần chạy `lakehouse_daily` sau dùng champion mới). Cần build image challenger trước |
 
 **Đã có sẵn Airflow trên máy** (2.4+ hoặc 3.x, chạy bằng docker compose)? Không cần bật Airflow riêng, chỉ cần:
 
@@ -495,6 +524,8 @@ Dashboard nằm trong `superset/` dạng YAML. Sửa trên giao diện xong: `ba
 | Bật / tắt Airflow | `docker compose --profile airflow up -d` / `docker compose --profile airflow stop` |
 | Chạy luồng realtime bằng 1 job gộp (ít RAM hơn) | `docker compose --profile realtime1 up -d` (thay cho `--profile realtime`) |
 | So scorecard với challenger EBM | `make challenger` |
+| Backtest scorecard theo tháng | `make backtest` |
+| Chọn ngưỡng theo chi phí thay vì F1 | `docker compose --profile jobs run --rm -e THRESHOLD_RULE=cost gold` |
 | Xem DAG có lỗi nạp không | `docker exec airflow airflow dags list-import-errors` |
 | Gỡ một mẻ streaming bị kẹt (tràn bộ nhớ lặp lại) | `bash scripts/go_me_ket.sh` |
 | Mở Spark SQL để thử | `docker compose --profile jobs run --rm spark-tools spark-sql` |
@@ -559,7 +590,8 @@ Real-time-Banking-Lakehouse/
 │   ├── silver_transformation.py    # Stream: Kafka -> Silver
 │   ├── stream_ingestion.py         # Stream GỘP (profile realtime1): Kafka -> MERGE Bronze + DLQ + Silver
 │   ├── batch_backfill.py           # Batch: CSV lịch sử -> Bronze + DLQ + Silver (MERGE)
-│   ├── gold_scoring.py             # Batch: Silver -> đặc trưng, scorecard, cảnh báo, đánh giá
+│   ├── gold_scoring.py             # Batch: Silver -> đặc trưng, scorecard / EBM champion, cảnh báo, đánh giá
+│   ├── gold_backtest.py            # Batch: backtest scorecard theo tháng, nhãn trễ 7 ngày, CI bootstrap
 │   ├── iceberg_maintenance.py      # Batch: gộp file nhỏ, đo trước/sau -> ops.maintenance_log
 │   └── common/
 │       ├── schema.py               # Sự kiện chuẩn: CSV/Kafka -> JSON -> cột có kiểu
@@ -568,10 +600,11 @@ Real-time-Banking-Lakehouse/
 │       ├── tables.py               # DDL các bảng, bỏ trùng, biến đổi sang Silver
 │       ├── gold.py                 # Đặc trưng theo thẻ, WoE, chấm điểm, precision/recall/AUC/AP
 │       ├── versioning.py           # Tag Nessie cho mỗi lần xuất bản Gold, giữ N tag gần nhất
+│       ├── ebm_scoring.py          # Chấm điểm EBM bằng bảng tra (Python thuần) + lý do cảnh báo
 │       └── streaming.py            # Đọc Kafka, in tiến độ (độ trễ mẻ, Kafka còn dồn, bản ghi trễ bị bỏ)
-├── tests/                          # 56 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 2 unit test dbt + dữ liệu mẫu tự sinh
+├── tests/                          # 63 test (4 test DAG chỉ chạy nơi có Airflow, như CI) + 2 unit test dbt + dữ liệu mẫu tự sinh
 ├── docs/model_card.md              # Model card: dữ liệu, cách đánh giá, kết quả, theo tháng / nhóm tuổi / danh mục, giới hạn
-├── ml/                             # Challenger EBM (challenger_ebm.py) + thước đo Python thuần (metrics.py)
+├── ml/                             # Challenger EBM + LightGBM, xuất / thăng hạng (challenger_ebm.py), thước đo + bootstrap (metrics.py), fold backtest (backtest_folds.py)
 ├── Makefile                        # Lệnh tắt: make help / up / test / demo / gold / dbt / reset
 ├── sql/                            # check_bronze / check_silver / check_gold / check_marts cho Trino
 └── scripts/
@@ -612,7 +645,8 @@ Mọi cổng chỉ mở cho `127.0.0.1` (chính máy này). Mật khẩu ghi dư
 - [x] **Giai đoạn 5.4** — Phiên bản hóa scorecard (tag Nessie mỗi lần chạy), dbt `on_table_exists: replace` + freshness + contract + unit test, `make demo` không cần Kaggle (CI chạy ở job `e2e`)
 - [x] **Giai đoạn 5.5 (Đợt 3)** — Job stream gộp exactly-once bằng MERGE (profile `realtime1`), drift PSI theo tháng, challenger EBM
 - [x] **Giai đoạn 5.6 (DS-1)** — So challenger công bằng (cùng số cảnh báo / cùng recall), cổng chất lượng đọc VALIDATION, metric theo thẻ, precision@10 kèm mức trần, bỏ đặc trưng tuổi, [model card](docs/model_card.md)
-- [ ] **DS-2** — Backtest theo tháng có độ trễ nhãn + khoảng tin cậy, ngưỡng theo chi phí, đưa EBM lên champion (chấm điểm trong Spark bằng bảng tra, giữ lý do cảnh báo), LightGBM làm mốc trần
+- [x] **DS-2** — Backtest theo tháng có độ trễ nhãn + khoảng tin cậy, ngưỡng theo chi phí, đưa EBM lên champion (chấm điểm trong Spark bằng bảng tra, giữ lý do cảnh báo), LightGBM làm mốc trần
+- [ ] **DS-3** — Calibration, chọn ngưỡng EBM theo chi phí trong challenger, so ứng viên mới với champion EBM hiện tại (không chỉ với scorecard), chấm điểm trong luồng realtime
 - [ ] Để sau, chỉ khi cần: đổi catalog Nessie sang Iceberg JDBC
 - [ ] **Giai đoạn 6** — CD (đẩy image lên GHCR), benchmark trước/sau bảo trì, hoàn thiện README
 

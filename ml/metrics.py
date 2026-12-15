@@ -87,3 +87,28 @@ def card_metrics(cards: list, times: list, amounts: list, labels: list, alerts: 
             "frauds_before_alert_median": (befores[(len(befores) - 1) // 2] if befores else None),
             "fraud_amount_lost_pct": (100.0 * sum(v[1] for v in per_card.values()) / total
                                       if total else None)}
+
+
+def bootstrap_ap_ci(cards: list, scores: list, labels: list, n_boot: int = 200,
+                    seed: int = 7, level: float = 0.95) -> tuple:
+    """Khoảng tin cậy của Average Precision bằng bootstrap THEO KHỐI THẺ: rút ngẫu nhiên có hoàn
+    lại các THẺ (kèm mọi giao dịch của thẻ), vì gian lận dồn trên cùng một thẻ — coi từng giao
+    dịch là độc lập sẽ cho khoảng tin cậy hẹp giả. Trả về (thấp, cao)."""
+    import random
+    by_card = {}
+    for c, s, y in zip(cards, scores, labels):
+        by_card.setdefault(c, []).append((s, y))
+    groups = list(by_card.values())
+    rng = random.Random(seed)
+    aps = []
+    for _ in range(n_boot):
+        sample = [g for _ in range(len(groups)) for g in [groups[rng.randrange(len(groups))]]]
+        s = [x for g in sample for x, _ in g]
+        y = [v for g in sample for _, v in g]
+        ap = average_precision(s, y)
+        if ap is not None:
+            aps.append(ap)
+    aps.sort()
+    lo = aps[int((1 - level) / 2 * len(aps))]
+    hi = aps[min(len(aps) - 1, int((1 + level) / 2 * len(aps)))]
+    return lo, hi
